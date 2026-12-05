@@ -329,8 +329,8 @@ class CheckoutTransactions(unittest.TestCase):
         def lines(first, second):
             return [{"ticket_type_id": kind, "quantity": q} for q in (first, second)]
 
-        self.assertEqual(commerce.normalize_items(lines(900, 100)), {kind: 1000})
-        self.assertEqual(commerce.normalize_items(lines(900, 900)), {kind: 1001})
+        self.assertEqual(commerce.normalize_items(lines(900, 100)), ({kind: 1000}, {}))
+        self.assertEqual(commerce.normalize_items(lines(900, 900)), ({kind: 1001}, {}))
         failed = self.basket([(kind, 900), (kind, 900)], key)
         self.assertEqual(failed.status_code, 400, failed.json)
         self.assertEqual(failed.json["error"]["code"], "max_per_order_exceeded")

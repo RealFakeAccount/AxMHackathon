@@ -21,7 +21,8 @@ from .db import connection, db
 from .team_access import access, access_for_write
 
 bp = Blueprint("webhooks", __name__)
-EVENTS = {"order.paid", "order.refunded", "ticket.checked_in", "waitlist.promoted", "event.cancelled"}
+EVENTS = {"order.paid", "order.refunded", "ticket.checked_in", "ticket.transferred",
+          "waitlist.promoted", "event.cancelled"}
 DNS_POOL = ThreadPoolExecutor(max_workers=4)
 DNS_SLOTS = threading.BoundedSemaphore(8)
 TIMEOUT = 5.0

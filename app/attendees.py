@@ -110,6 +110,8 @@ def _valid_row(row, types):
         return "Missing name."
     if row["ticket_type"] not in types:
         return "Unknown or ambiguous ticket type."
+    if types[row["ticket_type"]]["seated"]:
+        return "A seated ticket requires a seat selection."
     return None
 
 
@@ -124,7 +126,7 @@ def import_csv(org_id, event_id):
         fail(409, "event_cancelled")
     expire_event(conn, event)
     types = {}
-    for row in conn.execute("SELECT id,name,quantity-allocated AS remaining FROM ticket_types WHERE event_id=%s",
+    for row in conn.execute("SELECT id,name,seated,quantity-allocated AS remaining FROM ticket_types WHERE event_id=%s",
                             (event_id,)):
         # The import format names a type; a duplicate name cannot identify which allocation to debit.
         types[row["name"]] = row if row["name"] not in types else None
@@ -163,11 +165,11 @@ def _spreadsheet_text(value):
 def _export_rows(org_id, event_id):
     output = io.StringIO(newline="")
     writer = csv.writer(output)
-    writer.writerow(("ticket_id", "email", "name", "ticket_type", "status", "checked_in_at"))
+    writer.writerow(("ticket_id", "email", "name", "ticket_type", "seat", "status", "checked_in_at"))
     with connection() as conn, conn.cursor(name="attendee_csv") as cur:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         staff_event(conn, org_id, event_id)
-        cur.execute("""SELECT t.id,t.holder_email,t.holder_name,tt.name,t.status,t.checked_in_at
+        cur.execute("""SELECT t.id,t.holder_email,t.holder_name,tt.name,t.seat,t.status,t.checked_in_at
                        FROM tickets t JOIN ticket_types tt ON tt.id=t.ticket_type_id
                        WHERE t.event_id=%s ORDER BY t.created_at,t.id""", (event_id,))
         yield output.getvalue()
@@ -176,7 +178,7 @@ def _export_rows(org_id, event_id):
             output.truncate(0)
             for row in rows:
                 writer.writerow([_spreadsheet_text(row[key]) for key in
-                                 ("id", "holder_email", "holder_name", "name", "status")]
+                                 ("id", "holder_email", "holder_name", "name", "seat", "status")]
                                 + [utc(row["checked_in_at"]) if row["checked_in_at"] else ""])
             yield output.getvalue()
 

@@ -111,6 +111,20 @@ def create_legacy_sale(checkout, project, command):
                 original = client.expect(201, "POST", path, body, token, headers)
                 receipts.append((body, headers, original))
             reserved, complimentary = [original for _, _, original in receipts]
+            # The next release stored a pointer and sorted issued tickets by (created_at,id).
+            # Keep both historical encodings in the same upgrade fixture.
+            compact = []
+            for body, headers, original in receipts:
+                compact_key = secrets.token_hex(16)
+                command([*compose, "exec", "-T", "db", "psql", "-Xq", "-U", "postgres", "-d", "gatehouse",
+                         "-v", "ON_ERROR_STOP=1", "-v", f"key={headers['Idempotency-Key']}", "-v", f"copy={compact_key}"],
+                        stdin_text="""INSERT INTO idempotency(user_id,operation,key,fingerprint,response)
+                                      SELECT user_id,operation,:'copy',fingerprint,
+                                             jsonb_build_object('order_receipt_v1',response->'order'->>'id')
+                                      FROM idempotency WHERE operation='order' AND key=:'key';""")
+                tickets = sorted(original['tickets'], key=lambda t: (t['created_at'], t['id']))
+                compact.append((body, {"Idempotency-Key": compact_key}, dict(original, tickets=tickets)))
+            receipts.extend(compact)
             order = reserved["order"]["id"]
             paid = client.expect(200, "POST", f"/api/orders/{order}/pay",
                                  {"card_number": "4242424242424242"}, token)
@@ -131,7 +145,10 @@ def verify_upgraded_sale(client, fixture, command, compose):
     token, org, order, paid, path, receipts, hook_id, history = fixture
     assert history and history <= migration_history(command, compose), "A legacy migration was lost or reapplied"
     saved = client.expect(200, "GET", f"/api/orders/{order}", token=token)
-    assert saved == paid, "Paid order or ticket changed across the volume upgrade"
+    expected_order = dict(paid["order"], subtotal_cents=2500, discount_cents=0, fees_cents=0, tax_cents=0)
+    expected_tickets = [dict(t, price_paid_cents=t["price_cents"], fee_cents=0, tax_cents=0,
+                             refunded_cents=0, transfer_count=0, seat=None) for t in paid["tickets"]]
+    assert saved == {"order": expected_order, "tickets": expected_tickets}, "Historical paid sale changed"
     event_id = saved["order"]["event_id"]
     assert client.expect(200, "GET", f"/api/orgs/{org}/events/{event_id}", token=token)["event"]["team_id"] is None
     hooks = client.expect(200, "GET", f"/api/orgs/{org}/webhooks", token=token)
@@ -148,6 +165,6 @@ def verify_upgraded_sale(client, fixture, command, compose):
     client.expect(201, "POST", f"/api/orgs/{org}/orders/{order}/refunds",
                   {"ticket_ids": [paid["tickets"][0]["id"]]}, token, {"Idempotency-Key": secrets.token_hex(16)})
     assert client.expect(200, "GET", ledger, token=token)["summary"] == {
-        "gross_cents": 2500, "refunded_cents": 2500, "net_cents": 0}
+        "fees_cents": 0, "tax_cents": 0, "gross_cents": 2500, "refunded_cents": 2500, "net_cents": 0}
     print("Upgraded the 16.13 single-role volume: migration history, session, paid order and ticket survived; "
           "runtime appended the refund.", flush=True)

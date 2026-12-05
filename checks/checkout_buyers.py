@@ -141,6 +141,6 @@ class BookingCase:
         ledger = self.client.expect(200, "GET", f"/api/orgs/{self.org_id}/ledger?limit=100", token=self.owner)
         assert ledger["next_cursor"] is None
         gross = self.total * CLIENTS
-        assert ledger["summary"] == {"gross_cents": gross, "refunded_cents": 0, "net_cents": gross}
+        assert ledger["summary"] == {"fees_cents": 0, "tax_cents": 0, "gross_cents": gross, "refunded_cents": 0, "net_cents": gross}
         entries = [(row["order_id"], row["type"], row["amount_cents"]) for row in ledger["items"]]
         assert sorted(entries) == (sorted((oid, "payment", self.total) for oid in order_ids) if self.paid else [])

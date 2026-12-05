@@ -60,6 +60,8 @@ Near sellout, checkout reserves stock before issuing tickets. If concurrent free
 
 The [Teams addendum](Addendum%20A%20-%20Teams.md) defines inherited event access across up to five team levels. A lead can refund orders and see ledger entries for events in their subtree. Lead-created webhooks follow that scope at the time each event fires. [Team management](app/teams.py) · [Event permissions](app/team_access.py)
 
+[Addendum B](Addendum%20B%20-%20Promo%20codes%2C%20transfers%2C%20seats%20and%20fees.md) adds event promo codes, per-ticket fees and tax, reserved seats, and holder-to-holder transfers. Checkout captures the price breakdown and selected seats. A transfer rotates the admission code. An ordinary refund returns the discounted price and tax, while cancelling the event also returns retained fees.
+
 Compose starts four services. PostgreSQL stores the event catalog, holds, tickets, ledger and webhook queue. A one-shot migration service prepares the schema before Gunicorn starts serving the Flask app. Each Gunicorn process has its own Psycopg connection pool. The worker uses the same application code and polls independently for expired holds and due webhook deliveries. [Compose services](docker-compose.yml) · [Flask entry point](app/__init__.py) · [Connection handling](app/db.py)
 
 | Area | Implementation |
@@ -71,7 +73,7 @@ Compose starts four services. PostgreSQL stores the event catalog, holds, ticket
 | Delivery and background work | [Webhook code](app/webhooks.py) queues, signs and records deliveries. The [worker](app/worker.py) runs the delivery and expiry loops. |
 | Database | The [migration runner](app/migrate.py) applies numbered [SQL migrations](db/). The API and worker use a separate runtime database role. |
 
-To upgrade from a pre-Teams release, run these commands from the original Compose project directory. The build happens while the old services are still serving. Stopping the old API and worker before migration prevents either from applying organization-wide permissions to team-scoped data.
+To upgrade an existing release, run these commands from the original Compose project directory. Build while the old services are serving, then stop the old API and worker before migrating. Both processes must understand team permissions, seat reservations, pricing and ticket-code rotation before traffic resumes.
 
 ```sh
 docker compose build

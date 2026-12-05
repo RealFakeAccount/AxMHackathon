@@ -56,7 +56,7 @@ class TeamCommerce(unittest.TestCase):
         key = uuid4().hex
         self.refund(visible, ticket, 201, key=key)
         ledger = self.api.expect(200, "GET", self.base + "/ledger?limit=1", token=self.lead)
-        self.assertEqual(ledger["summary"], {"net_cents": 0, "gross_cents": 100, "refunded_cents": 100})
+        self.assertEqual(ledger["summary"], {"net_cents": 0, "fees_cents": 0, "tax_cents": 0, "gross_cents": 100, "refunded_cents": 100})
         self.assertIsNotNone(ledger["next_cursor"])
         next_page = self.api.expect(200, "GET", self.base + "/ledger?limit=1&cursor=" + ledger["next_cursor"],
                                     token=self.lead)

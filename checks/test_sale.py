@@ -54,7 +54,7 @@ class LastTicketTest(unittest.TestCase):
         detail = client.expect(200, "GET", f"/api/events/{event}")
         self.assertEqual(detail["ticket_types"][0]["remaining"], 0)
         ledger = client.expect(200, "GET", f"/api/orgs/{org}/ledger", token=owner)
-        self.assertEqual(ledger["summary"], {"gross_cents": 2500, "refunded_cents": 0, "net_cents": 2500})
+        self.assertEqual(ledger["summary"], {"fees_cents": 0, "tax_cents": 0, "gross_cents": 2500, "refunded_cents": 0, "net_cents": 2500})
         self.assertEqual(len(ledger["items"]), 1)
 
 

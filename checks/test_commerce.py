@@ -164,7 +164,7 @@ class CommerceCases(unittest.TestCase):
         page = self.send('GET', path, 200, self.owner)
         entries = []
         while True:
-            self.assertEqual(page['summary'], {'gross_cents': 1700, 'refunded_cents': 1700, 'net_cents': 0})
+            self.assertEqual(page['summary'], {'fees_cents': 0, 'tax_cents': 0, 'gross_cents': 1700, 'refunded_cents': 1700, 'net_cents': 0})
             entries.extend((item['type'], item['amount_cents']) for item in page['items'])
             if page['next_cursor'] is None:
                 break
@@ -268,7 +268,7 @@ class CommerceCases(unittest.TestCase):
             self.assertCountEqual([t['status'] for t in holder], ['valid', 'void', 'void'])
             self.assertTrue(all(t['order_id'] == paid[i]['order']['id'] for t in holder))
         ledger = self.send('GET', f'/api/orgs/{self.org}/ledger', 200, self.owner)
-        self.assertEqual(ledger['summary'], {'gross_cents': 9 * price, 'refunded_cents': 6 * price, 'net_cents': 3 * price})
+        self.assertEqual(ledger['summary'], {'fees_cents': 0, 'tax_cents': 0, 'gross_cents': 9 * price, 'refunded_cents': 6 * price, 'net_cents': 3 * price})
         expected = [(p['order']['id'], kind, price * qty) for p in paid for kind, qty in [('payment', 3), ('refund', 2)]]
         self.assertCountEqual([(e['order_id'], e['type'], e['amount_cents']) for e in ledger['items']], expected)
         detail = self.send('GET', f'/api/events/{self.event}', 200)

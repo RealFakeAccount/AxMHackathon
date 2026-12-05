@@ -25,7 +25,7 @@ REPLAY_SQL = """
 SELECT count(*), sum(pg_column_size(i.response)),
        sum(CASE WHEN o.total_cents = 0 THEN (SELECT count(*) FROM tickets t WHERE t.order_id = o.id) ELSE 0 END)
 FROM idempotency i
-JOIN orders o ON o.id = coalesce(i.response->>'order_receipt_v1', i.response->'order'->>'id')
+JOIN orders o ON o.id = coalesce(i.response->>'order_receipt_v2', i.response->>'order_receipt_v1', i.response->'order'->>'id')
 JOIN events e ON e.id = o.event_id
 WHERE i.operation = 'order' AND e.org_id = :'org';
 """

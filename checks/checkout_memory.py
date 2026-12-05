@@ -117,7 +117,7 @@ def trial(client, token, units, paid, mode, samples):
     ledger = client.expect(200, "GET", f"/api/orgs/{org}/ledger", token=token)
     total = sum(price * n for price, n in zip(prices, units))
     assert len(ledger["items"]) == int(paid)
-    assert ledger["summary"] == {"gross_cents": total, "net_cents": total, "refunded_cents": 0}
+    assert ledger["summary"] == {"fees_cents": 0, "tax_cents": 0, "gross_cents": total, "net_cents": total, "refunded_cents": 0}
     return setup_seconds
 
 

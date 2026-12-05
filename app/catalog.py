@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Blueprint, request
 
+from . import seats
 from .common import (APIError, EVENT_FIELDS, MAX_PER_ORDER, RESOURCE_ID, auth, body, fail,
                      no_body, org_event, page, text_value, utc)
 from .db import db
@@ -12,9 +13,9 @@ from .team_access import access, access_for_write, scoped_event
 
 bp = Blueprint("catalog", __name__)
 EVENT_REQUIRED = {"title", "description", "timezone", "starts_at_local", "ends_at_local"}
-EVENT_INPUTS = EVENT_REQUIRED | {"team_id"}
-TYPE_INPUTS = {"name", "price_cents", "quantity", "max_per_order", "sales_start", "sales_end"}
-TYPE_FIELDS = "id,event_id,name,price_cents,quantity,max_per_order,sales_start,sales_end,allocated"
+EVENT_INPUTS = EVENT_REQUIRED | {"team_id", "tax_rate_bps"}
+TYPE_INPUTS = {"name", "price_cents", "fee_cents", "quantity", "seats", "max_per_order", "sales_start", "sales_end"}
+TYPE_FIELDS = "id,event_id,name,price_cents,fee_cents,quantity,max_per_order,sales_start,sales_end,allocated,seated"
 WALL_TIME = r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,6})?)?"
 
 
@@ -25,7 +26,7 @@ def local_text(value):
 
 
 def event_view(row):
-    result = {k: row[k] for k in ("id","org_id","team_id","title","description","timezone","status")}
+    result = {k: row[k] for k in ("id","org_id","team_id","title","description","timezone","status","tax_rate_bps")}
     result.update({k: local_text(row[k]) for k in ("starts_at_local","ends_at_local")})
     result.update({k: utc(row[k]) for k in ("starts_at","ends_at")})
     result["cover_url"] = f"/api/events/{row['id']}/cover" if row["cover_type"] else None
@@ -33,7 +34,7 @@ def event_view(row):
 
 
 def ticket_type_view(row):
-    result = {k: row[k] for k in ("id","event_id","name","price_cents","quantity","max_per_order")}
+    result = {k: row[k] for k in ("id","event_id","name","price_cents","fee_cents","quantity","max_per_order","seated")}
     result.update({k: utc(row[k]) for k in ("sales_start","sales_end")})
     result["remaining"] = row["quantity"] - row["allocated"]
     return result
@@ -75,7 +76,8 @@ def event_values(data):
     end_wall, end = local_time(data["ends_at_local"], zone)
     if end <= start:
         fail(400, message="Event must end after it starts")
-    return title, description, data["timezone"], start_wall, end_wall, start, end
+    tax = bounded_integer(data.get("tax_rate_bps", 0), 0, 2500)
+    return title, description, data["timezone"], start_wall, end_wall, start, end, tax
 
 
 def bounded_integer(value, lo, hi):
@@ -105,7 +107,8 @@ def type_values(data):
     end = sales_time(data.get("sales_end"))
     if start and end and end < start:
         fail(400, message="Sales end precedes sales start")
-    return name, price, quantity, max_count, start, end
+    fee = bounded_integer(data.get("fee_cents", 0), 0, 100_000_000)
+    return name, price, quantity, max_count, start, end, fee
 
 
 def require_active(event):
@@ -187,7 +190,7 @@ def create_event(org_id):
     team_id = assigned_team(conn, org_id, scope, data)
     values = event_values(data)
     row = conn.execute(f"""INSERT INTO events(org_id,team_id,title,description,timezone,starts_at_local,
-                          ends_at_local,starts_at,ends_at,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'draft')
+                          ends_at_local,starts_at,ends_at,tax_rate_bps,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'draft')
                           RETURNING {EVENT_FIELDS}""", (org_id, team_id, *values)).fetchone()
     return {"event": event_view(row)}, 201
 
@@ -223,7 +226,7 @@ def patch_event(org_id, event_id):
     values = event_values({**event, **changes})
     require_active(event)
     row = conn.execute(f"""UPDATE events SET team_id=%s,title=%s,description=%s,timezone=%s,starts_at_local=%s,
-                           ends_at_local=%s,starts_at=%s,ends_at=%s WHERE id=%s RETURNING {EVENT_FIELDS}""",
+                           ends_at_local=%s,starts_at=%s,ends_at=%s,tax_rate_bps=%s WHERE id=%s RETURNING {EVENT_FIELDS}""",
                        (team_id, *values, event_id)).fetchone()
     return {"event": event_view(row)}
 
@@ -248,12 +251,21 @@ def publish(org_id, event_id):
 def create_type(org_id, event_id):
     conn = db()
     staff_event(conn, org_id, event_id)
-    values = type_values(body(TYPE_INPUTS, {"name","price_cents","quantity"}))
+    data = body(TYPE_INPUTS, {"name","price_cents"})
+    if ("seats" in data) == ("quantity" in data):
+        fail(400)
+    seated = "seats" in data
+    if seated:
+        seats.canonical_labels(data["seats"])
+        data["quantity"] = len(data["seats"])
+    values = type_values(data)
     _, event = staff_event(conn, org_id, event_id, lock=True)
     require_active(event)
     row = conn.execute(f"""INSERT INTO ticket_types(event_id,name,price_cents,quantity,max_per_order,
-                           sales_start,sales_end) VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING {TYPE_FIELDS}""",
-                       (event_id, *values)).fetchone()
+                           sales_start,sales_end,fee_cents,seated) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                           RETURNING {TYPE_FIELDS}""", (event_id, *values, seated)).fetchone()
+    if seated:
+        seats.create(conn, row["id"], data["seats"])
     return {"ticket_type": ticket_type_view(row)}, 201
 
 
@@ -270,11 +282,13 @@ def patch_type(org_id, event_id, type_id):
                            (type_id, event_id)).fetchone()
     if not current:
         fail(404)
+    if "seats" in changes or (current["seated"] and "quantity" in changes):
+        fail(400)
     values = type_values({**current, **changes})
     require_active(event)
     refresh_expirations(conn, event)
     row = conn.execute(f"""UPDATE ticket_types SET name=%s,price_cents=%s,quantity=%s,max_per_order=%s,
-                           sales_start=%s,sales_end=%s WHERE id=%s AND allocated<=%s RETURNING {TYPE_FIELDS}""",
+                           sales_start=%s,sales_end=%s,fee_cents=%s WHERE id=%s AND allocated<=%s RETURNING {TYPE_FIELDS}""",
                        (*values, type_id, values[2])).fetchone()
     if not row:
         fail(409, "quantity_below_sold")
@@ -300,3 +314,21 @@ def public_event(event_id):
     if not row:
         fail(404)
     return detail(conn, row, public=True)
+
+
+@bp.get("/events/<event_id>/ticket-types/<type_id>/seats")
+def seat_map(event_id, type_id):
+    conn = db()
+    # The event lock lets expiry, FIFO promotion and the returned page describe one point in time.
+    event = conn.execute("""SELECT e.id,e.org_id,e.tax_rate_bps,t.created_at FROM events e
+                            JOIN ticket_types t ON t.event_id=e.id
+                            WHERE e.status='published' AND e.id=%s AND t.id=%s FOR NO KEY UPDATE OF e""",
+                         (event_id, type_id)).fetchone()
+    if not event:
+        fail(404)
+    refresh_expirations(conn, event)
+    return page(conn, """SELECT s.position AS id,%s::timestamptz AS created_at,s.label,
+                         CASE WHEN s.order_id IS NULL THEN 'available' WHEN o.status='pending' THEN 'held'
+                              ELSE 'sold' END AS status FROM reserved_seats s
+                         LEFT JOIN orders o ON o.id=s.order_id WHERE s.ticket_type_id=%s""",
+                (event["created_at"], type_id), serialize=lambda row: {"label": row["label"], "status": row["status"]})

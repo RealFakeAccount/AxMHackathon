@@ -156,7 +156,7 @@ def owner(role):
 
 
 EVENT_FIELDS = ("id, org_id, team_id, title, description, timezone, starts_at_local, "
-                "ends_at_local, starts_at, ends_at, status, cover_type, created_at")
+                "ends_at_local, starts_at, ends_at, status, cover_type, created_at, tax_rate_bps")
 
 
 def org_event(conn, org_id, event_id, lock=False):

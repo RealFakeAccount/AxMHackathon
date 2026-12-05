@@ -7,7 +7,7 @@ from flask import Blueprint, request
 from psycopg import Rollback
 from psycopg.types.json import Jsonb
 
-from . import inventory
+from . import inventory, promos, seats
 from .common import MAX_PER_ORDER, auth, body, fail, no_body, owner, page
 from .db import db
 from .team_access import access, access_for_write, scoped_event
@@ -19,7 +19,7 @@ MAX_TICKETS_TO_STAGE = 100
 
 
 def public_event(conn, event_id, *, lock=None):
-    query = "SELECT id, org_id, status, starts_at FROM events WHERE id=%s AND status='published'"
+    query = "SELECT id, org_id, status, starts_at, tax_rate_bps FROM events WHERE id=%s AND status='published'"
     clause = {None: '', 'shared': ' FOR SHARE', 'exclusive': ' FOR UPDATE'}[lock]
     event = conn.execute(query + clause, (event_id,)).fetchone()
     if not event:
@@ -35,7 +35,7 @@ def require_refund_access(scope, team_id):
 
 
 def order_event(conn, user, order_id, *, buyer_only=False, org_id=None):
-    event = conn.execute("""SELECT e.id, e.org_id, e.team_id, o.user_id FROM orders o
+    event = conn.execute("""SELECT e.id, e.org_id, e.team_id, e.tax_rate_bps, o.user_id FROM orders o
                             JOIN events e ON e.id=o.event_id WHERE o.id=%s""", (order_id,)).fetchone()
     if not event or (org_id is not None and event['org_id'] != org_id):
         fail(404, 'not_found')
@@ -89,7 +89,8 @@ def commit_order_receipt(conn, order, rows):
 
 
 def replay_order(conn, receipt):
-    order_id = receipt.get('order_receipt_v1')
+    legacy = 'order_receipt_v1' in receipt
+    order_id = receipt.get('order_receipt_v1') if legacy else receipt.get('order_receipt_v2')
     if order_id is None:
         # Older rows retain the original body, including its exact ticket sequence.
         conn.commit()
@@ -98,23 +99,49 @@ def replay_order(conn, receipt):
     # Only status and card_last4 can change on an order after creation.
     order['status'] = 'pending' if order['total_cents'] else 'paid'
     order['card_last4'] = None
-    return finish_order_receipt(conn, inventory.order_json(order))
+    result = finish_order_receipt(conn, inventory.order_json(order))
+    if legacy:
+        # Pre-addendum compact receipts predate fees, transfers and seats.
+        # Replay precisely the fields present when the buyer checked out.
+        order_keys = ('id', 'user_id', 'event_id', 'items', 'total_cents', 'status',
+                      'expires_at', 'card_last4', 'created_at')
+        item_keys = ('ticket_type_id', 'quantity', 'price_cents')
+        ticket_keys = ('id', 'order_id', 'event_id', 'ticket_type_id', 'holder_email',
+                       'holder_name', 'price_cents', 'code', 'status', 'created_at', 'checked_in_at')
+        result['order'] = {key: result['order'][key] for key in order_keys}
+        result['order']['items'] = [{key: item[key] for key in item_keys} for item in result['order']['items']]
+        result['tickets'] = [{key: ticket[key] for key in ticket_keys} for ticket in result['tickets']]
+    return result
 
 
 def normalize_items(lines):
     if not isinstance(lines, list) or not lines:
         fail(400, message='items must be a nonempty list.')
     units = {}
+    selected = {}
     for line in lines:
-        if not isinstance(line, dict) or set(line) != {'ticket_type_id', 'quantity'}:
+        if not isinstance(line, dict) or set(line) not in ({'ticket_type_id', 'quantity'}, {'ticket_type_id', 'seats'}):
             fail(400)
-        type_id, quantity = line['ticket_type_id'], line['quantity']
-        if not isinstance(type_id, str) or not type_id or '\x00' in type_id or type(quantity) is not int or quantity < 1:
+        type_id = line['ticket_type_id']
+        if not isinstance(type_id, str) or not type_id or '\x00' in type_id:
             fail(400)
+        if 'seats' in line:
+            if type_id in units and type_id not in selected:
+                fail(400)
+            labels = seats.canonical_labels(line['seats'])
+            seen = selected.setdefault(type_id, set())
+            if not seen.isdisjoint(labels):
+                fail(400)
+            seen.update(labels)
+            quantity = len(labels)
+        else:
+            quantity = line['quantity']
+            if type_id in selected or type(quantity) is not int or quantity < 1:
+                fail(400)
         # All larger totals are invalid for every type. Keep the error marker small
         # for fingerprinting while preserving the later type and limit checks.
         units[type_id] = min(units.get(type_id, 0) + quantity, MAX_PER_ORDER + 1)
-    return dict(sorted(units.items()))
+    return dict(sorted(units.items())), {key: sorted(labels) for key, labels in selected.items()}
 
 
 def now(conn):
@@ -128,7 +155,8 @@ def order_types(conn, event_id, units):
 
 def plentiful_free_stock(types, units):
     return len(types) == len(units) and all(
-        t['price_cents'] == 0 and t['quantity'] - t['allocated'] >= MIN_BASKETS_FOR_PARALLEL_CHECKOUT * units[t['id']]
+        not t['seated'] and t['price_cents'] == 0 and t['fee_cents'] == 0
+        and t['quantity'] - t['allocated'] >= MIN_BASKETS_FOR_PARALLEL_CHECKOUT * units[t['id']]
         for t in types
     )
 
@@ -178,32 +206,48 @@ def create_order(event_id):
     conn = db()
     auth(conn)
     public_event(conn, event_id)
-    data = body({'items'}, {'items'})
+    data = body({'items', 'promo_code'}, {'items'})
     key = idempotency_key()
-    units = normalize_items(data['items'])
+    units, seat_keys = normalize_items(data['items'])
+    code = promos.checkout_code(data['promo_code']) if 'promo_code' in data else None
+    # Preserve fingerprints for existing quantity-only orders across upgrades.
+    canonical = [event_id, units]
+    if seat_keys or code is not None:
+        canonical.append({'seats': seat_keys, 'promo_code': code})
     user = auth(conn, lock_session=True)
-    fingerprint, previous = prior_result(conn, user['id'], 'order', key, [event_id, units])
+    fingerprint, previous = prior_result(conn, user['id'], 'order', key, canonical)
     if previous and previous['fingerprint'] == fingerprint:
         # The key may have waited on another request. Recheck event visibility
         # before serving the committed receipt; receipt reads need no inventory lock.
         public_event(conn, event_id)
         return replay_order(conn, previous['response']), 201
-    allow_staging = previous is None and sum(units.values()) <= MAX_TICKETS_TO_STAGE
+    allow_staging = previous is None and not seat_keys and code is None and sum(units.values()) <= MAX_TICKETS_TO_STAGE
     event, types, stage_free = checkout_inventory(conn, event_id, units, allow_staging=allow_staging)
     if len(types) != len(units):
         fail(400, message='One or more ticket types do not belong to this event.')
+    labels, unavailable = seats.resolve(conn, types, seat_keys)
     # The organizer confirmed that a buyer may hold multiple orders up to the available stock.
     if any(units[t['id']] > t['max_per_order'] for t in types):
         fail(400, 'max_per_order_exceeded')
     if previous:
         fail(409, 'idempotency_conflict')
+    promo = promos.for_order(conn, event_id, user['id'], code, list(units)) if code is not None else None
     require_sale_open(event, types, types[0]['sale_time'])
+    if unavailable:
+        fail(409, 'seat_unavailable')
     if any(units[t['id']] > t['quantity'] - t['allocated'] for t in types):
         fail(409, 'sold_out')
-    items = [{'ticket_type_id': t['id'], 'quantity': units[t['id']], 'price_cents': t['price_cents']} for t in types]
-    create = inventory.stage_free_order if stage_free else inventory.new_order
-    order = create(conn, event, user['id'], items)
-    remember(conn, user['id'], 'order', key, fingerprint, {'order_receipt_v1': order['id']})
+    items = [promos.price_item(t, units[t['id']], event['tax_rate_bps'], promo) for t in types]
+    for item in items:
+        if item['ticket_type_id'] in labels:
+            item['seats'] = labels[item['ticket_type_id']]
+    if stage_free:
+        order = inventory.stage_free_order(conn, event, user['id'], items)
+    elif promo:
+        order = inventory.new_order(conn, event, user['id'], items, promo_id=promo['id'])
+    else:
+        order = inventory.new_order(conn, event, user['id'], items)
+    remember(conn, user['id'], 'order', key, fingerprint, {'order_receipt_v2': order['id']})
     if stage_free:
         rows = inventory.issued_ticket_rows(conn, order['id'])
         allocate_staged_order(conn, event, types, units)
@@ -257,6 +301,7 @@ def cancel_order(order_id):
     if not updated:
         fail(409, 'invalid_order_state')
     order['status'] = 'cancelled'
+    seats.release_order(conn, order_id)
     inventory.release_units(conn, event, {i['ticket_type_id']: i['quantity'] for i in order['items']})
     return {'order': inventory.order_json(order)}
 
@@ -266,17 +311,34 @@ def get_order(order_id):
     conn = db()
     conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
     user = auth(conn)
-    order_event(conn, user, order_id)
+    event = order_event(conn, user, order_id)
     order = inventory.read_order(conn, order_id)
-    tickets = conn.execute('SELECT * FROM tickets WHERE order_id=%s ORDER BY created_at,id', (order_id,)).fetchall()
-    return {'order': inventory.order_json(order), 'tickets': [inventory.ticket_json(t) for t in tickets]}
+    tickets = conn.execute('''SELECT *, lower(holder_email)=lower(%s) AS held FROM tickets
+                              WHERE order_id=%s ORDER BY created_at,id''', (user['email'], order_id))
+    # Other readers have passed the event-scoped staff check. Buyers receive
+    # every ticket and the live code for those they still hold.
+    staff_view = event['user_id'] != user['id']
+    return {'order': inventory.order_json(order),
+            'tickets': [inventory.ticket_json(t, show_code=staff_view or t['held']) for t in tickets]}
 
 
 @bp.get('/me/orders')
 def my_orders():
     conn = db()
+    conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
     user = auth(conn)
-    return page(conn, inventory.ORDER_SELECT + ' WHERE o.user_id=%s', (user['id'],), serialize=inventory.order_json)
+    result = page(conn, inventory.ORDER_SELECT + ' WHERE o.user_id=%s', (user['id'],), serialize=inventory.order_json)
+    tickets_by_order = {}
+    for order in result['items']:
+        order['tickets'] = []
+        tickets_by_order[order['id']] = order['tickets']
+    if tickets_by_order:
+        tickets = conn.execute('''SELECT *, lower(holder_email)=lower(%s) AS held FROM tickets
+                                  WHERE order_id=ANY(%s) ORDER BY order_id,created_at,id''',
+                               (user['email'], list(tickets_by_order)))
+        for ticket in tickets:
+            tickets_by_order[ticket['order_id']].append(inventory.ticket_json(ticket, show_code=ticket['held']))
+    return result
 
 
 @bp.get('/me/tickets')
@@ -353,8 +415,10 @@ def ledger(org_id):
                       WHERE l.org_id=%s AND e.team_id=ANY(%s)'''
         params.append(list(scope.led))
     result = page(conn, 'SELECT l.id,l.org_id,l.order_id,l.type,l.amount_cents,l.created_at' + source, params)
-    sums = conn.execute('''SELECT coalesce(sum(amount_cents) FILTER (WHERE type='payment'),0)::bigint AS gross_cents,
-                                  coalesce(sum(amount_cents) FILTER (WHERE type='refund'),0)::bigint AS refunded_cents
+    sums = conn.execute('''SELECT coalesce(sum(l.amount_cents) FILTER (WHERE l.type='payment'),0)::bigint AS gross_cents,
+                                  coalesce(sum(l.amount_cents) FILTER (WHERE l.type='refund'),0)::bigint AS refunded_cents,
+                                  coalesce(sum(CASE WHEN l.type='payment' THEN l.fees_cents ELSE -l.fees_cents END),0)::bigint AS fees_cents,
+                                  coalesce(sum(CASE WHEN l.type='payment' THEN l.tax_cents ELSE -l.tax_cents END),0)::bigint AS tax_cents
                           ''' + source, params).fetchone()
     sums['net_cents'] = sums['gross_cents'] - sums['refunded_cents']
     result['summary'] = sums
