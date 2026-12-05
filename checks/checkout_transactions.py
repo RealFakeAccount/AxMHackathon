@@ -1,4 +1,5 @@
 """Exercise checkout transaction boundaries in the disposable rehearsal database."""
+import json
 import os
 import secrets
 import time
@@ -8,7 +9,7 @@ from queue import Queue
 from threading import Barrier
 from unittest.mock import patch
 
-from app import commerce, create_app, inventory
+from app import commerce, create_app, inventory, webhooks
 from app.db import connection, db
 
 
@@ -91,6 +92,95 @@ class CheckoutTransactions(unittest.TestCase):
             self.assertEqual(scarce.status_code, 201, scarce.json)
             self.assertEqual(len(scarce.json["tickets"]), 3)
             stage.assert_not_called()
+
+    def test_large_free_baskets_reserve_first_and_replay(self):
+        kinds = [self.ticket_type(f"Section {i}", 200) for i in range(11)]
+        self.publish()
+        hundred = [(kind, 10) for kind in kinds[:10]]
+        with patch.object(inventory, "stage_free_order", wraps=inventory.stage_free_order) as stage:
+            key = secrets.token_hex(12)
+            first = self.basket(hundred, key)
+            self.assertEqual(first.status_code, 201, first.json)
+            self.assertEqual(len(first.json["tickets"]), 100)
+            replay = self.basket(reversed(hundred), key)
+            self.assertEqual((replay.status_code, replay.data), (201, first.data))
+            stage.assert_called_once()
+            stage.reset_mock()
+
+            larger_key = secrets.token_hex(12)
+            over_type_limit = self.basket(hundred + [(kinds[0], 1)], larger_key)
+            self.assertEqual(over_type_limit.status_code, 400, over_type_limit.json)
+            self.assertEqual(over_type_limit.json["error"]["code"], "max_per_order_exceeded")
+            valid = hundred + [(kinds[10], 1)]
+            larger = self.basket(valid, larger_key)
+            self.assertEqual(larger.status_code, 201, larger.json)
+            self.assertCountEqual([ticket["ticket_type_id"] for ticket in larger.json["tickets"]],
+                                  [kind for kind, quantity in valid for _ in range(quantity)])
+            replay = self.basket(reversed(valid), larger_key)
+            self.assertEqual((replay.status_code, replay.data), (201, larger.data))
+            stage.assert_not_called()
+
+    def test_staged_order_paid_webhook_scope_and_replay(self):
+        teams = self.org + "/teams"
+        root = self.create(teams, {"name": "North"})["team"]["id"]
+        child = self.create(teams, {"name": "Music", "parent_team_id": root})["team"]["id"]
+        sibling = self.create(teams, {"name": "South"})["team"]["id"]
+        assigned = self.client.patch(self.manage, headers=self.headers, json={"team_id": child})
+        self.assertEqual(assigned.status_code, 200, assigned.json)
+        kind = self.ticket_type("Free admission", 80)
+        self.publish()
+
+        def subscribe(headers):
+            with patch.object(webhooks, "_destination"):
+                hook = self.client.post(self.org + "/webhooks", headers=headers, json={
+                    "url": "https://fixture.example.test/receive", "events": ["order.paid"],
+                })
+            self.assertEqual(hook.status_code, 201, hook.json)
+            return hook.json["webhook"]["id"]
+
+        def lead_subscription(team_id, *, remove=False):
+            email = secrets.token_hex(12) + "@example.test"
+            account = self.create("/api/auth/register", {
+                "name": "Lead", "email": email, "password": secrets.token_urlsafe(24),
+            })
+            self.create(self.org + "/members", {"email": email, "role": "staff"})
+            members = f"{teams}/{team_id}/members"
+            user_id = account["user"]["id"]
+            self.create(members, {"user_id": user_id, "role": "lead"})
+            hook_id = subscribe({"Authorization": "Bearer " + account["token"]})
+            if remove:
+                self.assertEqual(self.client.delete(f"{members}/{user_id}", headers=self.headers).status_code, 204)
+            return hook_id
+
+        owner = subscribe(self.headers)
+        ancestor = lead_subscription(root)
+        outside = lead_subscription(sibling)
+        dormant = lead_subscription(root, remove=True)
+
+        def jobs():
+            with connection() as conn:
+                return conn.execute("""SELECT id,webhook_id,event_id,payload FROM webhook_jobs
+                                       WHERE webhook_id=ANY(%s) ORDER BY webhook_id,id""",
+                                    ([owner, ancestor, outside, dormant],)).fetchall()
+
+        key = secrets.token_hex(12)
+        with patch.object(inventory, "stage_free_order", wraps=inventory.stage_free_order) as stage:
+            first = self.order(kind, 2, key)
+            self.assertEqual(first.status_code, 201, first.json)
+            stage.assert_called_once()
+            original_jobs = jobs()
+            self.assertCountEqual([job["webhook_id"] for job in original_jobs], [owner, ancestor])
+            self.assertEqual(len({job["payload"] for job in original_jobs}), 1)
+            for job in original_jobs:
+                message = json.loads(job["payload"])
+                self.assertEqual(message["id"], job["event_id"])
+                self.assertEqual(message["type"], "order.paid")
+                self.assertEqual(message["data"], {"order": first.json["order"]})
+            replay = self.order(kind, 2, key)
+            self.assertEqual(replay.status_code, 201, replay.json)
+            self.assertEqual(replay.data, first.data)
+            stage.assert_called_once()
+        self.assertEqual(jobs(), original_jobs)
 
     def test_unpaid_hold_on_another_type_disables_staging_until_paid(self):
         free = self.ticket_type("Free", 80)
@@ -231,6 +321,21 @@ class CheckoutTransactions(unittest.TestCase):
         self.assertEqual((reply.json["order"]["status"], reply.json["order"]["total_cents"]), ("pending", 250))
         self.assertEqual(reply.json["tickets"], [])
         self.assertEqual(self.client.get(self.event).json["ticket_types"][0]["remaining"], 78)
+
+    def test_invalid_duplicate_quantity_is_bounded_before_fingerprinting(self):
+        kind = self.publish_type(0)
+        key = secrets.token_hex(12)
+
+        def lines(first, second):
+            return [{"ticket_type_id": kind, "quantity": q} for q in (first, second)]
+
+        self.assertEqual(commerce.normalize_items(lines(900, 100)), {kind: 1000})
+        self.assertEqual(commerce.normalize_items(lines(900, 900)), {kind: 1001})
+        failed = self.basket([(kind, 900), (kind, 900)], key)
+        self.assertEqual(failed.status_code, 400, failed.json)
+        self.assertEqual(failed.json["error"]["code"], "max_per_order_exceeded")
+        retried = self.order(kind, 1, key)
+        self.assertEqual(retried.status_code, 201, retried.json)
 
     def test_receipt_read_failure_rolls_back_order_and_key(self):
         kind = self.publish_type(0)

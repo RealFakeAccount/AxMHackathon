@@ -35,6 +35,7 @@ def fail(status, code=None, message=None):
 
 
 RESOURCE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+MAX_PER_ORDER = 1000
 
 
 def install_errors(app):

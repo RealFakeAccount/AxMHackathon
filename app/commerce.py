@@ -8,12 +8,14 @@ from psycopg import Rollback
 from psycopg.types.json import Jsonb
 
 from . import inventory
-from .common import auth, body, fail, no_body, owner, page
+from .common import MAX_PER_ORDER, auth, body, fail, no_body, owner, page
 from .db import db
 from .team_access import access, access_for_write, scoped_event
 
 bp = Blueprint('commerce', __name__)
 MIN_BASKETS_FOR_PARALLEL_CHECKOUT = 8
+# Bound ticket rows prepared before stock is secured. Larger valid baskets reserve first.
+MAX_TICKETS_TO_STAGE = 100
 
 
 def public_event(conn, event_id, *, lock=None):
@@ -109,7 +111,9 @@ def normalize_items(lines):
         type_id, quantity = line['ticket_type_id'], line['quantity']
         if not isinstance(type_id, str) or not type_id or '\x00' in type_id or type(quantity) is not int or quantity < 1:
             fail(400)
-        units[type_id] = units.get(type_id, 0) + quantity
+        # All larger totals are invalid for every type. Keep the error marker small
+        # for fingerprinting while preserving the later type and limit checks.
+        units[type_id] = min(units.get(type_id, 0) + quantity, MAX_PER_ORDER + 1)
     return dict(sorted(units.items()))
 
 
@@ -184,7 +188,8 @@ def create_order(event_id):
         # before serving the committed receipt; receipt reads need no inventory lock.
         public_event(conn, event_id)
         return replay_order(conn, previous['response']), 201
-    event, types, stage_free = checkout_inventory(conn, event_id, units, allow_staging=previous is None)
+    allow_staging = previous is None and sum(units.values()) <= MAX_TICKETS_TO_STAGE
+    event, types, stage_free = checkout_inventory(conn, event_id, units, allow_staging=allow_staging)
     if len(types) != len(units):
         fail(400, message='One or more ticket types do not belong to this event.')
     # The organizer confirmed that a buyer may hold multiple orders up to the available stock.

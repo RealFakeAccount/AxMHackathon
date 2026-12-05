@@ -4,7 +4,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Blueprint, request
 
-from .common import APIError, EVENT_FIELDS, RESOURCE_ID, auth, body, fail, no_body, org_event, page, text_value, utc
+from .common import (APIError, EVENT_FIELDS, MAX_PER_ORDER, RESOURCE_ID, auth, body, fail,
+                     no_body, org_event, page, text_value, utc)
 from .db import db
 from .team_access import access, access_for_write, scoped_event
 
@@ -99,7 +100,7 @@ def type_values(data):
     name = text_value(data["name"], 512)
     price = bounded_integer(data["price_cents"], 0, 100_000_000)
     quantity = bounded_integer(data["quantity"], 1, 1_000_000)
-    max_count = bounded_integer(data.get("max_per_order", 10), 1, 1000)
+    max_count = bounded_integer(data.get("max_per_order", 10), 1, MAX_PER_ORDER)
     start = sales_time(data.get("sales_start"))
     end = sales_time(data.get("sales_end"))
     if start and end and end < start:
