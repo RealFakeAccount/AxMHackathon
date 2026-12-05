@@ -1,0 +1,16 @@
+services:
+  api:
+    environment:
+      WEBHOOK_ALLOWED_HOSTS: receiver
+      WEBHOOK_RETRY_BASE_SECONDS: 1
+  worker:
+    environment:
+      WEBHOOK_ALLOWED_HOSTS: receiver
+      WEBHOOK_RETRY_BASE_SECONDS: 1
+  receiver:
+    image: python:3.12-slim
+    command: ["python", "-u", "/srv/receiver.py"]
+    volumes:
+      - ./checks/receiver.py:/srv/receiver.py:ro
+    ports:
+      - "127.0.0.1:${GATEHOUSE_RECEIVER_PORT:-18090}:8090"
