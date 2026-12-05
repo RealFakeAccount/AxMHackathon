@@ -101,6 +101,8 @@ It clones the current commit locally and assigns a private Compose project and e
 
 The rehearsal and checkout benchmarks exercise the image pinned in Compose. The rehearsal checks that the packaged application files, migrations and pinned Python dependencies match the checkout. To publish a runtime update, push a new `runtime-v*` Git tag, then copy the image index digest from the publisher’s job summary into the Compose file. Test the updated pin before promoting it to `main`.
 
+For runtime-v1.0.0, fresh native runners reached the health endpoint in 9.21 seconds on AMD64 and 12.70 seconds on ARM64. Both times include anonymous image pulls, database initialization and migrations. Each runner used an empty Docker store and passed two checkout tests after startup. [Native cold-start run](https://github.com/RealFakeAccount/AxMHackathon/actions/runs/47565182094)
+
 To also rehearse an in-place upgrade, run `python3 -m checks.rehearse --upgrade` from a clone with the original release in its Git history. It creates a paid ticket on a disposable 16.13 instance, upgrades that volume to 16.16, verifies the session, ticket and migration history, and issues a refund using the restricted runtime role.
 
 For a quick check, run these commands against the development service.
