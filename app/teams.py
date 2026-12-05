@@ -210,12 +210,15 @@ def add_member(org_id, team_id):
     if user_id is None or data["role"] not in ("lead", "member"):
         fail(400)
     added = conn.execute("""
-        INSERT INTO team_memberships(org_id, team_id, user_id, role) VALUES (%s,%s,%s,%s)
-        ON CONFLICT DO NOTHING RETURNING team_id, user_id, role
+        WITH added AS (
+            INSERT INTO team_memberships(org_id, team_id, user_id, role) VALUES (%s,%s,%s,%s)
+            ON CONFLICT DO NOTHING RETURNING team_id, user_id, role
+        )
+        SELECT a.team_id, a.role, u.id, u.email, u.name FROM added a JOIN users u ON u.id=a.user_id
     """, (org_id, team_id, user_id, data["role"])).fetchone()
     if not added:
         fail(409, "already_member")
-    return added, 201
+    return {"team_id": added["team_id"], "user": public_user(added), "role": added["role"]}, 201
 
 
 @bp.delete("/orgs/<org_id>/teams/<team_id>/members/<user_id>")

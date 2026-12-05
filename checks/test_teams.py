@@ -38,7 +38,8 @@ class Teams(unittest.TestCase):
     def join(self, team_id, user, role, caller=None):
         values = {"user_id": user["user"]["id"], "role": role}
         result = self.call(201, "POST", self.members(team_id), values, caller)
-        self.assertEqual(result, dict(values, team_id=team_id))
+        public_user = {field: user["user"][field] for field in ("id", "email", "name")}
+        self.assertEqual(result, {"team_id": team_id, "user": public_user, "role": role})
 
     def test_team_name_limit_applies_to_creation_and_renaming(self):
         name = "🎟" * 512

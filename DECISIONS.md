@@ -10,7 +10,7 @@ These choices apply where the kickoff brief leaves implementation or response de
 ## Implementation choices
 
 - Email addresses are stripped of surrounding whitespace and stored in lowercase. Holder and buyer remain separate identities, so a complimentary ticket can be claimed by email through the holder’s account.
-- If logout commits before a valid write takes its session lock, the write returns `401`. Once the write has locked its session, logout waits for that transaction to finish. Other sessions for the same user stay valid.
+- If logout commits before a valid caller-requested change takes its session lock, the request returns `401`. Once the write has locked its session, logout waits for that transaction to finish. Other sessions for the same user stay valid. A waitlist position read may refresh expired holds and promote the next buyer using the same deadline and queue rules as the background worker.
 - Event edits that change only the time zone retain the displayed wall times and recompute UTC. Wall times use minute precision unless seconds or fractions are needed. A sales window includes its start and excludes its end.
 - Public and administrative lists use a stable `(created_at, id)` order. Cursors are authenticated and scoped to the route, filters and bearer session. A cursor remains valid across restarts.
 - Prices are captured on order lines when the hold begins. A later ticket-type edit cannot change a held order’s total or a refund’s value.

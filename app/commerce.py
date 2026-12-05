@@ -336,6 +336,8 @@ def waitlist(event_id, type_id):
     if request.method in ('POST', 'DELETE'):
         auth(conn, lock_session=True)
     event = public_event(conn, event_id, lock=True)
+    # Even a position read refreshes due holds. Expiry and FIFO promotion use
+    # event deadlines, exactly as in the worker, independently of this session.
     inventory.expire_event(conn, event)
     tt = conn.execute('SELECT * FROM ticket_types WHERE id=%s AND event_id=%s', (type_id, event_id)).fetchone()
     if request.method in ('GET', 'HEAD', 'DELETE'):
