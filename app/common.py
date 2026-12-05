@@ -147,19 +147,12 @@ def lock_org(conn, org_id, *, shared=False):
     conn.execute(f"SELECT id FROM orgs WHERE id=%s {mode}", (org_id,)).fetchone()
 
 
-def member_for_write(conn, org_id, user_id):
-    # Take this lock before event or order locks. A separate READ COMMITTED
-    # statement sees a revocation that committed while this request was waiting.
-    lock_org(conn, org_id, shared=True)
-    return member(conn, org_id, user_id)
-
-
 def owner(role):
     if role != "owner":
         fail(403)
 
 
-EVENT_FIELDS = ("id, org_id, title, description, timezone, starts_at_local, "
+EVENT_FIELDS = ("id, org_id, team_id, title, description, timezone, starts_at_local, "
                 "ends_at_local, starts_at, ends_at, status, cover_type, created_at")
 
 

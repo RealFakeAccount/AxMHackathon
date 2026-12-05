@@ -5,11 +5,13 @@ import re
 import secrets
 import struct
 from collections import Counter
+from itertools import chain
 
 from flask import Blueprint, Response, request
 from PIL import Image, UnidentifiedImageError
 
-from .common import APIError, auth, body, fail, member, member_for_write, org_event, page, utc
+from .catalog import staff_event
+from .common import APIError, body, fail, page, utc
 from .db import connection, db
 from .identity import email_value
 from . import webhooks
@@ -19,15 +21,6 @@ CSV_BYTES = 1_048_576
 COVER_BYTES = 5_242_880
 CSV_ROWS = 1000
 csv.field_size_limit(CSV_BYTES)
-
-
-def _staff_event(conn, org_id, event_id, *, lock=False):
-    user_id = auth(conn)["id"]
-    if lock:
-        member_for_write(conn, org_id, user_id)
-    else:
-        member(conn, org_id, user_id)
-    return org_event(conn, org_id, event_id, lock=lock)
 
 
 def _file(limit):
@@ -46,11 +39,11 @@ def _file(limit):
 def check_in(org_id, event_id):
     from .inventory import ticket_json
     conn = db()
-    _staff_event(conn, org_id, event_id)
+    staff_event(conn, org_id, event_id)
     code = body({"code"}, {"code"})["code"]
     if not isinstance(code, str) or not code or "\x00" in code:
         fail(400)
-    _staff_event(conn, org_id, event_id, lock=True)
+    staff_event(conn, org_id, event_id, lock=True)
     ticket = conn.execute("SELECT * FROM tickets WHERE event_id=%s AND code=%s",
                           (event_id, code)).fetchone()
     if not ticket:
@@ -62,7 +55,7 @@ def check_in(org_id, event_id):
     updated = conn.execute("""UPDATE tickets SET status='checked_in',checked_in_at=clock_timestamp()
                               WHERE id=%s RETURNING *""", (ticket["id"],)).fetchone()
     result = {"ticket": ticket_json(updated)}
-    webhooks.emit(conn, org_id, "ticket.checked_in", result)
+    webhooks.emit(conn, org_id, event_id, "ticket.checked_in", result)
     return result
 
 
@@ -70,7 +63,8 @@ def check_in(org_id, event_id):
 def attendees(org_id, event_id):
     from .inventory import ticket_json
     conn = db()
-    _staff_event(conn, org_id, event_id)
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    staff_event(conn, org_id, event_id)
     query = request.args.get("q", "")
     if "\x00" in query:
         fail(400)
@@ -123,9 +117,9 @@ def _valid_row(row, types):
 def import_csv(org_id, event_id):
     from .inventory import expire_event
     conn = db()
-    _staff_event(conn, org_id, event_id)
+    staff_event(conn, org_id, event_id)
     rows = _read_rows(_file(CSV_BYTES))
-    event = _staff_event(conn, org_id, event_id, lock=True)
+    _, event = staff_event(conn, org_id, event_id, lock=True)
     if event["status"] == "cancelled":
         fail(409, "event_cancelled")
     expire_event(conn, event)
@@ -166,15 +160,17 @@ def _spreadsheet_text(value):
     return value
 
 
-def _export_rows(event_id):
+def _export_rows(org_id, event_id):
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     writer.writerow(("ticket_id", "email", "name", "ticket_type", "status", "checked_in_at"))
-    yield output.getvalue()
     with connection() as conn, conn.cursor(name="attendee_csv") as cur:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        staff_event(conn, org_id, event_id)
         cur.execute("""SELECT t.id,t.holder_email,t.holder_name,tt.name,t.status,t.checked_in_at
                        FROM tickets t JOIN ticket_types tt ON tt.id=t.ticket_type_id
                        WHERE t.event_id=%s ORDER BY t.created_at,t.id""", (event_id,))
+        yield output.getvalue()
         while rows := cur.fetchmany(256):
             output.seek(0)
             output.truncate(0)
@@ -187,9 +183,13 @@ def _export_rows(event_id):
 
 @bp.get("/orgs/<org_id>/events/<event_id>/attendees.csv")
 def export_csv(org_id, event_id):
-    _staff_event(db(), org_id, event_id)
-    return Response(_export_rows(event_id), content_type="text/csv; charset=utf-8",
-                    headers={"Content-Disposition": 'attachment; filename="attendees.csv"'})
+    rows = _export_rows(org_id, event_id)
+    # Authorize before sending headers and stream from the same database snapshot.
+    header = next(rows)
+    response = Response(chain((header,), rows), content_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="attendees.csv"'})
+    response.call_on_close(rows.close)
+    return response
 
 
 def _media_type(raw):
@@ -207,10 +207,10 @@ def _media_type(raw):
 @bp.put("/orgs/<org_id>/events/<event_id>/cover")
 def upload_cover(org_id, event_id):
     conn = db()
-    _staff_event(conn, org_id, event_id)
+    staff_event(conn, org_id, event_id)
     raw = _file(COVER_BYTES)
     media_type = _media_type(raw)
-    event = _staff_event(conn, org_id, event_id, lock=True)
+    _, event = staff_event(conn, org_id, event_id, lock=True)
     if event["status"] == "cancelled":
         fail(409, "event_cancelled")
     conn.execute("UPDATE events SET cover_data=%s,cover_type=%s WHERE id=%s", (raw, media_type, event_id))

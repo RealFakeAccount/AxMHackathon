@@ -109,6 +109,41 @@ class WebhookAuthorization(unittest.TestCase):
         self.assertEqual(listed.status_code, 200)
         self.assertEqual(listed.json["items"], [saved.json["webhook"]])
 
+    def test_registration_uses_team_role_after_destination_validation(self):
+        self.add_member("owner")
+        team = self.client.post(self.org + "/teams", headers=self.other_headers, json={"name": "Music"})
+        self.assertEqual(team.status_code, 201)
+        members = f"{self.org}/teams/{team.json['team']['id']}/members"
+        added = self.client.post(members, headers=self.other_headers,
+                                 json={"user_id": self.creator["id"], "role": "lead"})
+        self.assertEqual(added.status_code, 201)
+
+        def demote_to_lead(url, deadline):
+            with self.app.app_context():
+                reply = self.client.patch(self.org + "/members/" + self.creator["id"],
+                                          headers=self.other_headers, json={"role": "staff"})
+                self.assertEqual(reply.status_code, 200)
+
+        with patch.object(webhooks, "_destination", side_effect=demote_to_lead):
+            saved = self.register_hook()
+        self.assertEqual(saved.status_code, 201)
+        with connection() as observer:
+            hook = observer.execute("SELECT lead_user_id FROM webhooks WHERE id=%s",
+                                    (saved.json["webhook"]["id"],)).fetchone()
+            self.assertEqual(hook["lead_user_id"], self.creator["id"])
+
+        def revoke_lead(url, deadline):
+            with self.app.app_context():
+                reply = self.client.delete(members + "/" + self.creator["id"], headers=self.other_headers)
+                self.assertEqual(reply.status_code, 204)
+
+        with patch.object(webhooks, "_destination", side_effect=revoke_lead):
+            denied = self.register_hook()
+        self.assertEqual(denied.status_code, 403)
+        self.assertNotIn("secret", denied.json)
+        listed = self.client.get(self.hooks, headers=self.other_headers)
+        self.assertEqual(listed.json["items"], [saved.json["webhook"]])
+
 
 if __name__ == "__main__":
     unittest.main()

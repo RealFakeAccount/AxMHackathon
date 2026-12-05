@@ -4,13 +4,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Blueprint, request
 
-from .common import (EVENT_FIELDS, auth, body, fail, member, member_for_write,
-                     no_body, org_event, page, text_value, utc)
+from .common import APIError, EVENT_FIELDS, RESOURCE_ID, auth, body, fail, no_body, org_event, page, text_value, utc
 from .db import db
+from .team_access import access, scoped_event
 
 
 bp = Blueprint("catalog", __name__)
-EVENT_INPUTS = {"title", "description", "timezone", "starts_at_local", "ends_at_local"}
+EVENT_REQUIRED = {"title", "description", "timezone", "starts_at_local", "ends_at_local"}
+EVENT_INPUTS = EVENT_REQUIRED | {"team_id"}
 TYPE_INPUTS = {"name", "price_cents", "quantity", "max_per_order", "sales_start", "sales_end"}
 TYPE_FIELDS = "id,event_id,name,price_cents,quantity,max_per_order,sales_start,sales_end,allocated"
 WALL_TIME = r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,6})?)?"
@@ -23,7 +24,7 @@ def local_text(value):
 
 
 def event_view(row):
-    result = {k: row[k] for k in ("id","org_id","title","description","timezone","status")}
+    result = {k: row[k] for k in ("id","org_id","team_id","title","description","timezone","status")}
     result.update({k: local_text(row[k]) for k in ("starts_at_local","ends_at_local")})
     result.update({k: utc(row[k]) for k in ("starts_at","ends_at")})
     result["cover_url"] = f"/api/events/{row['id']}/cover" if row["cover_type"] else None
@@ -121,71 +122,117 @@ def detail(conn, event, public=False):
     due = conn.execute("""SELECT 1 FROM orders WHERE event_id=%s AND status='pending'
                           AND expires_at<=clock_timestamp() LIMIT 1""", (event["id"],)).fetchone()
     if due:
-        event = org_event(conn, event["org_id"], event["id"], lock=True)
-        if public and event["status"] != "published":
-            fail(404)
+        if public:
+            event = org_event(conn, event["org_id"], event["id"], lock=True)
+            if event["status"] != "published":
+                fail(404)
+        else:
+            # Expiring holds needs a writable transaction and current authorization.
+            conn.commit()
+            _, event = staff_event(conn, event["org_id"], event["id"], lock=True)
         refresh_expirations(conn, event)
     types = conn.execute(f"""SELECT {TYPE_FIELDS} FROM ticket_types WHERE event_id=%s
                              ORDER BY created_at,id""", (event["id"],)).fetchall()
     return {"event": event_view(event), "ticket_types": [ticket_type_view(t) for t in types]}
 
 
-def authorize_org(conn, org_id):
-    user_id = auth(conn)["id"]
-    member(conn, org_id, user_id)
-    return user_id
+def staff_event(conn, org_id, event_id, *, lock=False):
+    scope = access(conn, org_id, auth(conn)["id"], write=lock)
+    return scope, scoped_event(conn, scope, org_id, event_id, lock=lock)
+
+
+def assigned_team(conn, org_id, scope, data, event=None):
+    current = event["team_id"] if event else None
+    team_id = data.get("team_id", current)
+    if team_id == current:
+        return current
+    if team_id is not None:
+        if not isinstance(team_id, str):
+            fail(400)
+        if not RESOURCE_ID.fullmatch(team_id) or not conn.execute(
+            "SELECT 1 FROM teams WHERE org_id=%s AND id=%s", (org_id, team_id)
+        ).fetchone():
+            fail(404)
+    if event is None:
+        allowed = scope.covers(team_id)
+    else:
+        allowed = scope.role == "owner" or (scope.leads(current) and scope.leads(team_id))
+    if not allowed:
+        fail(403)
+    return team_id
+
+
+def event_body(conn, org_id, scope, event=None):
+    try:
+        return body(EVENT_INPUTS, EVENT_REQUIRED if event is None else ())
+    except APIError:
+        # An unrelated invalid field cannot conceal a missing team or forbidden move.
+        try:
+            submitted = request.get_json(silent=True)
+        except (RecursionError, ValueError):
+            submitted = None
+        if isinstance(submitted, dict) and "team_id" in submitted:
+            assigned_team(conn, org_id, scope, submitted, event)
+        raise
 
 
 @bp.post("/orgs/<org_id>/events")
 def create_event(org_id):
     conn = db()
-    user_id = authorize_org(conn, org_id)
-    values = event_values(body(EVENT_INPUTS, EVENT_INPUTS))
-    member_for_write(conn, org_id, user_id)
-    row = conn.execute(f"""INSERT INTO events(org_id,title,description,timezone,starts_at_local,
-                          ends_at_local,starts_at,ends_at,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'draft')
-                          RETURNING {EVENT_FIELDS}""", (org_id, *values)).fetchone()
+    user_id = auth(conn)["id"]
+    scope = access(conn, org_id, user_id)
+    data = event_body(conn, org_id, scope)
+    scope = access(conn, org_id, user_id, write=True)
+    team_id = assigned_team(conn, org_id, scope, data)
+    values = event_values(data)
+    row = conn.execute(f"""INSERT INTO events(org_id,team_id,title,description,timezone,starts_at_local,
+                          ends_at_local,starts_at,ends_at,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'draft')
+                          RETURNING {EVENT_FIELDS}""", (org_id, team_id, *values)).fetchone()
     return {"event": event_view(row)}, 201
 
 
 @bp.get("/orgs/<org_id>/events")
 def list_events(org_id):
     conn = db()
-    authorize_org(conn, org_id)
-    return page(conn, f"SELECT {EVENT_FIELDS} FROM events WHERE org_id=%s", (org_id,), serialize=event_view)
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    scope = access(conn, org_id, auth(conn)["id"])
+    sql = f"SELECT {EVENT_FIELDS} FROM events WHERE org_id=%s"
+    params = [org_id]
+    if scope.covered is not None:
+        sql += " AND (team_id IS NULL OR team_id=ANY(%s))"
+        params.append(list(scope.covered))
+    return page(conn, sql, params, serialize=event_view)
 
 
 @bp.get("/orgs/<org_id>/events/<event_id>")
 def get_event(org_id, event_id):
     conn = db()
-    authorize_org(conn, org_id)
-    return detail(conn, org_event(conn, org_id, event_id))
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    _, event = staff_event(conn, org_id, event_id)
+    return detail(conn, event)
 
 
 @bp.patch("/orgs/<org_id>/events/<event_id>")
 def patch_event(org_id, event_id):
     conn = db()
-    user_id = authorize_org(conn, org_id)
-    org_event(conn, org_id, event_id)
-    changes = body(EVENT_INPUTS)
-    member_for_write(conn, org_id, user_id)
-    event = org_event(conn, org_id, event_id, lock=True)
+    scope, event = staff_event(conn, org_id, event_id)
+    changes = event_body(conn, org_id, scope, event)
+    scope, event = staff_event(conn, org_id, event_id, lock=True)
+    team_id = assigned_team(conn, org_id, scope, changes, event)
     values = event_values({**event, **changes})
     require_active(event)
-    row = conn.execute(f"""UPDATE events SET title=%s,description=%s,timezone=%s,starts_at_local=%s,
+    row = conn.execute(f"""UPDATE events SET team_id=%s,title=%s,description=%s,timezone=%s,starts_at_local=%s,
                            ends_at_local=%s,starts_at=%s,ends_at=%s WHERE id=%s RETURNING {EVENT_FIELDS}""",
-                       (*values, event_id)).fetchone()
+                       (team_id, *values, event_id)).fetchone()
     return {"event": event_view(row)}
 
 
 @bp.post("/orgs/<org_id>/events/<event_id>/publish")
 def publish(org_id, event_id):
     conn = db()
-    user_id = authorize_org(conn, org_id)
-    org_event(conn, org_id, event_id)
+    staff_event(conn, org_id, event_id)
     no_body()
-    member_for_write(conn, org_id, user_id)
-    event = org_event(conn, org_id, event_id, lock=True)
+    _, event = staff_event(conn, org_id, event_id, lock=True)
     require_active(event)
     if event["status"] == "published":
         return {"event": event_view(event)}
@@ -199,11 +246,9 @@ def publish(org_id, event_id):
 @bp.post("/orgs/<org_id>/events/<event_id>/ticket-types")
 def create_type(org_id, event_id):
     conn = db()
-    user_id = authorize_org(conn, org_id)
-    org_event(conn, org_id, event_id)
+    staff_event(conn, org_id, event_id)
     values = type_values(body(TYPE_INPUTS, {"name","price_cents","quantity"}))
-    member_for_write(conn, org_id, user_id)
-    event = org_event(conn, org_id, event_id, lock=True)
+    _, event = staff_event(conn, org_id, event_id, lock=True)
     require_active(event)
     row = conn.execute(f"""INSERT INTO ticket_types(event_id,name,price_cents,quantity,max_per_order,
                            sales_start,sales_end) VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING {TYPE_FIELDS}""",
@@ -214,15 +259,12 @@ def create_type(org_id, event_id):
 @bp.patch("/orgs/<org_id>/events/<event_id>/ticket-types/<type_id>")
 def patch_type(org_id, event_id, type_id):
     conn = db()
-    user_id = authorize_org(conn, org_id)
-    visible = conn.execute("""SELECT 1 FROM ticket_types t JOIN events e ON e.id=t.event_id
-                              WHERE t.id=%s AND e.id=%s AND e.org_id=%s""",
-                           (type_id, event_id, org_id)).fetchone()
+    staff_event(conn, org_id, event_id)
+    visible = conn.execute("SELECT 1 FROM ticket_types WHERE id=%s AND event_id=%s", (type_id, event_id)).fetchone()
     if not visible:
         fail(404)
     changes = body(TYPE_INPUTS)
-    member_for_write(conn, org_id, user_id)
-    event = org_event(conn, org_id, event_id, lock=True)
+    _, event = staff_event(conn, org_id, event_id, lock=True)
     current = conn.execute(f"SELECT {TYPE_FIELDS} FROM ticket_types WHERE id=%s AND event_id=%s",
                            (type_id, event_id)).fetchone()
     if not current:

@@ -7,8 +7,9 @@ from flask import Blueprint, request
 from psycopg.types.json import Jsonb
 
 from . import inventory
-from .common import auth, body, fail, member, member_for_write, no_body, org_event, owner, page
+from .common import auth, body, fail, no_body, owner, page
 from .db import db
+from .team_access import access, scoped_event
 
 bp = Blueprint('commerce', __name__)
 
@@ -21,19 +22,26 @@ def public_event(conn, event_id, *, lock=False):
     return event
 
 
+def require_refund_access(scope, team_id):
+    if not scope.covers(team_id):
+        fail(404)
+    if scope.role != 'owner' and not scope.leads(team_id):
+        fail(403)
+
+
 def order_event(conn, user, order_id, *, buyer_only=False, org_id=None):
-    role = member(conn, org_id, user['id']) if org_id is not None else None
-    scope = conn.execute("""SELECT e.id, e.org_id, o.user_id FROM orders o
+    event = conn.execute("""SELECT e.id, e.org_id, e.team_id, o.user_id FROM orders o
                             JOIN events e ON e.id=o.event_id WHERE o.id=%s""", (order_id,)).fetchone()
-    if not scope or (org_id is not None and scope['org_id'] != org_id):
+    if not event or (org_id is not None and event['org_id'] != org_id):
         fail(404, 'not_found')
     if org_id is not None:
-        owner(role)
-    elif user['id'] != scope['user_id']:
-        member(conn, scope['org_id'], user['id'])
+        require_refund_access(access(conn, org_id, user['id']), event['team_id'])
+    elif user['id'] != event['user_id']:
+        if not access(conn, event['org_id'], user['id']).covers(event['team_id']):
+            fail(404)
         if buyer_only:
             fail(403, 'forbidden')
-    return scope
+    return event
 
 
 def locked_order(conn, event, order_id):
@@ -217,10 +225,15 @@ def my_tickets():
 @bp.get('/orgs/<org_id>/orders')
 def org_orders(org_id):
     conn = db()
+    conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
     user = auth(conn)
-    member(conn, org_id, user['id'])
+    scope = access(conn, org_id, user['id'])
     query = inventory.ORDER_SELECT + ' JOIN events e ON e.id=o.event_id WHERE e.org_id=%s'
-    return page(conn, query, (org_id,), serialize=inventory.order_json)
+    params = [org_id]
+    if scope.covered is not None:
+        query += ' AND (e.team_id IS NULL OR e.team_id=ANY(%s))'
+        params.append(list(scope.covered))
+    return page(conn, query, params, serialize=inventory.order_json)
 
 
 @bp.post('/orgs/<org_id>/orders/<order_id>/refunds')
@@ -235,8 +248,10 @@ def refund(org_id, order_id):
     if len(set(ids)) != len(ids):
         fail(400, message='A ticket can only be listed once per refund.')
     ids = sorted(ids)
-    owner(member_for_write(conn, org_id, user['id']))
-    order = locked_order(conn, event, order_id)
+    scope = access(conn, org_id, user['id'], write=True)
+    event = scoped_event(conn, scope, org_id, event['id'], lock=True)
+    require_refund_access(scope, event['team_id'])
+    order = inventory.read_order(conn, order_id)
     tickets = conn.execute('SELECT * FROM tickets WHERE order_id=%s AND id=ANY(%s)', (order_id, ids)).fetchall()
     if len(tickets) != len(ids):
         fail(400, message='One or more tickets do not belong to this order.')
@@ -261,11 +276,21 @@ def ledger(org_id):
     conn = db()
     conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
     user = auth(conn)
-    owner(member(conn, org_id, user['id']))
-    result = page(conn, 'SELECT id,org_id,order_id,type,amount_cents,created_at FROM ledger WHERE org_id=%s', (org_id,))
+    scope = access(conn, org_id, user['id'])
+    source = ' FROM ledger l'
+    params = [org_id]
+    if scope.role == 'owner':
+        source += ' WHERE l.org_id=%s'
+    else:
+        if not scope.led:
+            fail(403)
+        source += ''' JOIN orders o ON o.id=l.order_id JOIN events e ON e.id=o.event_id
+                      WHERE l.org_id=%s AND e.team_id=ANY(%s)'''
+        params.append(list(scope.led))
+    result = page(conn, 'SELECT l.id,l.org_id,l.order_id,l.type,l.amount_cents,l.created_at' + source, params)
     sums = conn.execute('''SELECT coalesce(sum(amount_cents) FILTER (WHERE type='payment'),0)::bigint AS gross_cents,
                                   coalesce(sum(amount_cents) FILTER (WHERE type='refund'),0)::bigint AS refunded_cents
-                           FROM ledger WHERE org_id=%s''', (org_id,)).fetchone()
+                          ''' + source, params).fetchone()
     sums['net_cents'] = sums['gross_cents'] - sums['refunded_cents']
     result['summary'] = sums
     return result
@@ -277,12 +302,13 @@ def cancel_event(org_id, event_id):
 
     conn = db()
     user = auth(conn)
-    role = member(conn, org_id, user['id'])
-    org_event(conn, org_id, event_id)
-    owner(role)
+    scope = access(conn, org_id, user['id'])
+    scoped_event(conn, scope, org_id, event_id)
+    owner(scope.role)
     no_body()
-    owner(member_for_write(conn, org_id, user['id']))
-    event = org_event(conn, org_id, event_id, lock=True)
+    scope = access(conn, org_id, user['id'], write=True)
+    event = scoped_event(conn, scope, org_id, event_id, lock=True)
+    owner(scope.role)
     if event['status'] == 'cancelled':
         fail(409, 'event_cancelled')
     return {'event': event_view(inventory.cancel_event(conn, event))}

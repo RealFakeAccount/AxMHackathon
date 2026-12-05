@@ -111,16 +111,31 @@ def create_legacy_sale(checkout, project, command):
                                  {"card_number": "4242424242424242"}, token)
             client.expect(200, "POST", f"/api/orgs/{org}/events/{event}/check-in",
                           {"code": complimentary["tickets"][0]["code"]}, token)
-            return token, org, order, paid, path, receipts, migration_history(command, compose)
+            hook_id = command([*compose, "exec", "-T", "db", "psql", "-XqAt", "-U", "postgres",
+                               "-d", "gatehouse", "-v", "ON_ERROR_STOP=1", "-v", f"org={org}"],
+                              stdin_text="""INSERT INTO webhooks(org_id,url,events,secret)
+                                            VALUES (:'org','https://legacy.example.invalid',
+                                                    ARRAY['event.cancelled'],gen_random_uuid()::text) RETURNING id;""",
+                              capture=True).stdout.strip()
+            return token, org, order, paid, path, receipts, hook_id, migration_history(command, compose)
         finally:
             command([*compose, "down"], check=True)
 
 
 def verify_upgraded_sale(client, fixture, command, compose):
-    token, org, order, paid, path, receipts, history = fixture
+    token, org, order, paid, path, receipts, hook_id, history = fixture
     assert history and history <= migration_history(command, compose), "A legacy migration was lost or reapplied"
     saved = client.expect(200, "GET", f"/api/orders/{order}", token=token)
     assert saved == paid, "Paid order or ticket changed across the volume upgrade"
+    event_id = saved["order"]["event_id"]
+    assert client.expect(200, "GET", f"/api/orgs/{org}/events/{event_id}", token=token)["event"]["team_id"] is None
+    hooks = client.expect(200, "GET", f"/api/orgs/{org}/webhooks", token=token)
+    assert [hook["id"] for hook in hooks["items"]] == [hook_id]
+    legacy_owner = command([*compose, "exec", "-T", "db", "psql", "-XqAt", "-U", "postgres",
+                            "-d", "gatehouse", "-v", f"hook={hook_id}"],
+                           stdin_text="SELECT lead_user_id IS NULL FROM webhooks WHERE id=:'hook';",
+                           capture=True).stdout.strip()
+    assert legacy_owner == "t", "A legacy organization-wide webhook lost its scope"
     for body, headers, original in receipts:
         assert client.expect(201, "POST", path, body, token, headers) == original, "Legacy order receipt changed"
     ledger = f"/api/orgs/{org}/ledger"

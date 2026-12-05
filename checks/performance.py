@@ -56,6 +56,21 @@ def burst(base, method, requests, *, rounds=1):
     return p95, statistics.median(times), [value for _, value in results]
 
 
+def seed_teams(client, org, owner, event):
+    teams = f"/api/orgs/{org}/teams"
+    def create(name, parent=None):
+        return client.expect(201, "POST", teams, {"name": name, "parent_team_id": parent}, owner)["team"]["id"]
+
+    root = create("Concerts")
+    child = create("Local shows", root)
+    other = create("Sports")
+    lead = client.user("Concerts lead")
+    client.expect(201, "POST", f"/api/orgs/{org}/members", {"email": lead["user"]["email"], "role": "staff"}, owner)
+    client.expect(201, "POST", f"{teams}/{root}/members", {"user_id": lead["user"]["id"], "role": "lead"}, owner)
+    client.expect(200, "PATCH", f"/api/orgs/{org}/events/{event}", {"team_id": child}, owner)
+    return lead["token"], other
+
+
 def run(seed, rounds):
     client = Client()
     user = client.user("Load buyer")
@@ -70,10 +85,12 @@ def run(seed, rounds):
     reads = []
     if seed:
         user_id, email = user["user"]["id"], user["user"]["email"]
+        lead, other_team = seed_teams(client, org, token, event)
         sql = Path(__file__).with_name("performance_seed.sql").read_text()
         subprocess.run(["docker", "compose", "exec", "-T", "db", "psql", "-q", "-X", "-U", "postgres",
                         "-d", "gatehouse", "-v", "ON_ERROR_STOP=1", "-v", f"org={org}", "-v", f"event={event}",
-                        "-v", f"kind={kind}", "-v", f"buyer={user_id}", "-v", f"email={email}"],
+                        "-v", f"kind={kind}", "-v", f"buyer={user_id}", "-v", f"email={email}",
+                        "-v", f"other_team={other_team}"],
                        input=sql, text=True, check=True, timeout=90)
         ledger = client.expect(200, "GET", f"/api/orgs/{org}/ledger", token=token)
         assert ledger["summary"]["gross_cents"] == 25_000_000
@@ -85,6 +102,8 @@ def run(seed, rounds):
             ("org orders", f"/api/orgs/{org}/orders", token, "items"),
             ("attendees", f"/api/orgs/{org}/events/{event}/attendees", token, "items"),
             ("ledger", f"/api/orgs/{org}/ledger", token, "summary"),
+            ("lead org orders", f"/api/orgs/{org}/orders", lead, "items"),
+            ("lead ledger", f"/api/orgs/{org}/ledger", lead, "summary"),
         ]
     failures = []
     for name, path, auth, field in reads:
@@ -94,7 +113,9 @@ def run(seed, rounds):
             if field == "items" or field == "summary":
                 assert len(value["items"]) == 50
             if field == "summary":
-                assert value["summary"]["net_cents"] == 25_000_000
+                assert value["summary"]["net_cents"] == (12_500_000 if auth == lead else 25_000_000)
+            if name == "lead org orders":
+                assert all(order["event_id"] == event for order in value["items"])
         print(f"{name:16s} n={len(results):3d} p50={median:6.1f} ms p95={p95:6.1f} ms", flush=True)
         if p95 >= 500:
             failures.append(name)

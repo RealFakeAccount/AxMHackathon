@@ -16,8 +16,9 @@ from urllib.parse import quote, urlsplit
 
 from flask import Blueprint
 
-from .common import auth, body, fail, lock_org, member, member_for_write, no_body, owner, page, uid, utc
+from .common import auth, body, fail, lock_org, no_body, page, uid, utc
 from .db import connection, db
+from .team_access import access
 
 bp = Blueprint("webhooks", __name__)
 EVENTS = {"order.paid", "order.refunded", "ticket.checked_in", "waitlist.promoted", "event.cancelled"}
@@ -88,10 +89,28 @@ def _hook_json(row):
     return {**{k: row[k] for k in ("id", "org_id", "url", "events")}, "created_at": utc(row["created_at"])}
 
 
+def _subscription_lead(conn, org_id, hook_id=None):
+    """Return the lead's identity, or None for organization-wide owner access."""
+    user_id = auth(conn)["id"]
+    scope = access(conn, org_id, user_id)
+    if hook_id is not None:
+        hook = conn.execute("SELECT lead_user_id FROM webhooks WHERE org_id=%s AND id=%s",
+                            (org_id, hook_id)).fetchone()
+        if not hook:
+            fail(404)
+    if scope.role == "owner":
+        return None
+    if not scope.led:
+        fail(403)
+    if hook_id is not None and hook["lead_user_id"] != user_id:
+        fail(404)
+    return user_id
+
+
 @bp.post("/orgs/<org_id>/webhooks")
 def create(org_id):
     with connection() as preflight:
-        owner(member(preflight, org_id, auth(preflight)["id"]))
+        _subscription_lead(preflight, org_id)
     values = body({"url", "events"}, {"url", "events"})
     events = values["events"]
     if (not isinstance(events, list) or not events
@@ -104,12 +123,12 @@ def create(org_id):
     # Imports can share this lock. Membership changes must wait until registration commits.
     conn = db()
     lock_org(conn, org_id, shared=True)
-    owner(member(conn, org_id, auth(conn)["id"]))
+    lead_id = _subscription_lead(conn, org_id)
     secret = secrets.token_urlsafe(32)
     hook = conn.execute(
-        """INSERT INTO webhooks (org_id, url, events, secret) VALUES (%s,%s,%s,%s)
+        """INSERT INTO webhooks (org_id, url, events, secret, lead_user_id) VALUES (%s,%s,%s,%s,%s)
            RETURNING id, org_id, url, events, created_at""",
-        (org_id, values["url"], list(dict.fromkeys(events)), secret),
+        (org_id, values["url"], list(dict.fromkeys(events)), secret, lead_id),
     ).fetchone()
     return {"webhook": _hook_json(hook), "secret": secret}, 201
 
@@ -117,26 +136,20 @@ def create(org_id):
 @bp.get("/orgs/<org_id>/webhooks")
 def list_hooks(org_id):
     conn = db()
-    owner(member(conn, org_id, auth(conn)["id"]))
-    return page(conn, "SELECT id,org_id,url,events,created_at FROM webhooks WHERE org_id=%s",
-                (org_id,), serialize=_hook_json)
-
-
-def _own_hook(conn, org_id, hook_id):
-    user_id = auth(conn)["id"]
-    role = member(conn, org_id, user_id)
-    if not conn.execute("SELECT 1 FROM webhooks WHERE id=%s AND org_id=%s", (hook_id, org_id)).fetchone():
-        fail(404, "not_found")
-    owner(role)
-    return user_id
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    lead_id = _subscription_lead(conn, org_id)
+    return page(conn, """SELECT id,org_id,url,events,created_at FROM webhooks WHERE org_id=%s
+                         AND (%s::text IS NULL OR lead_user_id=%s)""", (org_id, lead_id, lead_id),
+                serialize=_hook_json)
 
 
 @bp.delete("/orgs/<org_id>/webhooks/<hook_id>")
 def delete(org_id, hook_id):
     conn = db()
-    user_id = _own_hook(conn, org_id, hook_id)
+    _subscription_lead(conn, org_id, hook_id)
     no_body()
-    owner(member_for_write(conn, org_id, user_id))
+    lock_org(conn, org_id, shared=True)
+    _subscription_lead(conn, org_id, hook_id)
     if not conn.execute("DELETE FROM webhooks WHERE org_id=%s AND id=%s", (org_id, hook_id)).rowcount:
         fail(404, "not_found")
     return "", 204
@@ -145,7 +158,8 @@ def delete(org_id, hook_id):
 @bp.get("/orgs/<org_id>/webhooks/<hook_id>/deliveries")
 def deliveries(org_id, hook_id):
     conn = db()
-    _own_hook(conn, org_id, hook_id)
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    _subscription_lead(conn, org_id, hook_id)
     return page(conn, """SELECT id,event_id,attempt,status_code,created_at FROM webhook_attempts
                          WHERE webhook_id=%s""", (hook_id,),
                 serialize=lambda row: {**row, "created_at": utc(row["created_at"])})
@@ -162,15 +176,23 @@ def _public_payload(value):
     return value
 
 
-def emit(conn, org_id, event_type, data):
+def emit(conn, org_id, catalog_event_id, event_type, data):
     event_id = uid()
     now = datetime.now(timezone.utc)
     envelope = {"id": event_id, "type": event_type, "created_at": utc(now), "data": _public_payload(data)}
     payload = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    # Snapshot the recipients in the triggering transaction. A later team change
+    # affects future events; retries use the jobs and payload already saved.
     conn.execute(
         """INSERT INTO webhook_jobs (webhook_id, event_id, payload)
-           SELECT id,%s,%s FROM webhooks WHERE org_id=%s AND %s=ANY(events) ORDER BY id FOR KEY SHARE""",
-        (event_id, payload, org_id, event_type),
+           SELECT h.id,%s,%s FROM webhooks h WHERE h.org_id=%s AND %s=ANY(h.events)
+           AND (h.lead_user_id IS NULL OR EXISTS (
+               SELECT 1 FROM events e
+               JOIN team_ancestry a ON a.org_id=e.org_id AND a.descendant_id=e.team_id
+               JOIN team_memberships m ON m.org_id=a.org_id AND m.team_id=a.ancestor_id
+               WHERE e.id=%s AND e.org_id=h.org_id AND m.user_id=h.lead_user_id AND m.role='lead'
+           )) ORDER BY h.id FOR KEY SHARE OF h""",
+        (event_id, payload, org_id, event_type, catalog_event_id),
     )
 
 

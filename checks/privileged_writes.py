@@ -11,7 +11,8 @@ from PIL import Image
 from psycopg.errors import LockNotAvailable
 
 from app import attendees, catalog, commerce, create_app, webhooks
-from app.common import lock_org, member, member_for_write
+from app.common import lock_org, member
+from app.team_access import access
 from app.db import connection
 
 
@@ -106,7 +107,7 @@ class PrivilegedWrites(unittest.TestCase):
                 changer.execute("UPDATE memberships SET role='staff' WHERE org_id=%s AND user_id=%s", membership)
                 self.assertEqual(member(reader, *membership), "owner")
                 reader_pid = reader.info.backend_pid
-                role = pool.submit(member_for_write, reader, *membership)
+                scope = pool.submit(access, reader, *membership, write=True)
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
                     row = changer.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s)) AS blocking",
@@ -116,7 +117,7 @@ class PrivilegedWrites(unittest.TestCase):
                     time.sleep(0.01)
                 else:
                     self.fail("The role change did not block the write guard")
-            self.assertEqual(role.result(timeout=5), "staff")
+            self.assertEqual(scope.result(timeout=5).role, "staff")
 
     def test_catalog_writes_follow_current_membership(self):
         for method, path, body, success in (
@@ -184,6 +185,23 @@ class PrivilegedWrites(unittest.TestCase):
         self.assertEqual(self.call("GET", detail, 200)["tickets"][0]["status"], "void")
         self.assertEqual(self.call("GET", ledger, 200)["summary"]["refunded_cents"], 100)
         self.call("POST", path, 403, body, dict(self.actor, **{"Idempotency-Key": key}))
+
+    def test_pending_lead_refund_rechecks_event_assignment(self):
+        self.add("staff")
+        teams = self.org + "/teams"
+        music = self.call("POST", teams, 201, {"name": "Music"})["team"]["id"]
+        sports = self.call("POST", teams, 201, {"name": "Sports"})["team"]["id"]
+        self.call("POST", f"{teams}/{music}/members", 201, {"user_id": self.user["id"], "role": "lead"})
+        self.call("PATCH", self.event, 200, {"team_id": music})
+        paid = self.paid_order()
+        order = paid["order"]["id"]
+        ledger = self.org + "/ledger"
+        before = self.call("GET", ledger, 200)
+        self.write(commerce, "POST", f"{self.org}/orders/{order}/refunds", 404,
+                   {"ticket_ids": [paid["tickets"][0]["id"]]}, key=secrets.token_hex(12),
+                   before=lambda: self.call("PATCH", self.event, 200, {"team_id": sports}))
+        self.assertEqual(self.call("GET", "/api/orders/" + order, 200), paid)
+        self.assertEqual(self.call("GET", ledger, 200), before)
 
     def test_event_cancellation_follows_current_owner_role(self):
         paid = self.paid_order()

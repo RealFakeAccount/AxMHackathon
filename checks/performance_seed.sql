@@ -6,8 +6,8 @@ CREATE TEMP TABLE event_map (
 INSERT INTO event_map VALUES (0, :'event', :'kind');
 INSERT INTO event_map
 SELECT n,gen_random_uuid()::text,gen_random_uuid()::text FROM generate_series(1,99) AS n;
-INSERT INTO events(id,org_id,title,description,timezone,starts_at_local,ends_at_local,starts_at,ends_at,status)
-SELECT event_id, :'org', 'Fixture event ' || n,'','UTC',
+INSERT INTO events(id,org_id,team_id,title,description,timezone,starts_at_local,ends_at_local,starts_at,ends_at,status)
+SELECT event_id, :'org', :'other_team', 'Fixture event ' || n,'','UTC',
        (CURRENT_DATE + 365)::timestamp,(CURRENT_DATE + 366)::timestamp,
        CURRENT_DATE + 365,CURRENT_DATE + 366,'published' FROM event_map WHERE n>0;
 INSERT INTO ticket_types(id,event_id,name,price_cents,quantity)

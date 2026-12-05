@@ -63,7 +63,7 @@ def issue_tickets(conn, event, order):
         if order['total_cents']:
             conn.execute("INSERT INTO ledger (org_id, order_id, type, amount_cents) VALUES (%s,%s,'payment',%s)",
                          (event['org_id'], order['id'], order['total_cents']))
-        emit(conn, event['org_id'], 'order.paid', {'order': order_json(order)})
+        emit(conn, event['org_id'], event['id'], 'order.paid', {'order': order_json(order)})
 
 
 def new_order(conn, event, user_id, items):
@@ -106,7 +106,7 @@ def release_units(conn, event, released):
             order = new_order(conn, event, entry['user_id'], [
                 {'ticket_type_id': type_id, 'quantity': 1, 'price_cents': tt['price_cents']},
             ])
-            emit(conn, event['org_id'], 'waitlist.promoted', {'order': order})
+            emit(conn, event['org_id'], event['id'], 'waitlist.promoted', {'order': order})
 
 
 def expire_event(conn, event):
@@ -150,7 +150,7 @@ def refund_tickets(conn, event, order, tickets):
     conn.execute("INSERT INTO ledger(org_id,order_id,type,amount_cents) VALUES (%s,%s,'refund',%s)",
                  (event['org_id'], order['id'], amount))
     result = {'order': order_json(order), 'refund': refund}
-    emit(conn, event['org_id'], 'order.refunded', result)
+    emit(conn, event['org_id'], event['id'], 'order.refunded', result)
     release_units(conn, event, Counter(t['ticket_type_id'] for t in tickets))
     return result
 
@@ -186,8 +186,8 @@ def cancel_event(conn, event):
         orders = {r['id']: r for r in conn.execute(ORDER_SELECT + ' WHERE o.id=ANY(%s)', (order_ids,))}
         for refund in refunds:
             refund['created_at'] = utc(refund['created_at'])
-            emit(conn, event['org_id'], 'order.refunded', {'order': order_json(orders[refund['order_id']]),
+            emit(conn, event['org_id'], event['id'], 'order.refunded', {'order': order_json(orders[refund['order_id']]),
                                                          'refund': refund})
     conn.execute('UPDATE ticket_types SET allocated=0 WHERE event_id=%s', (event['id'],))
-    emit(conn, event['org_id'], 'event.cancelled', {'event': event_view(event)})
+    emit(conn, event['org_id'], event['id'], 'event.cancelled', {'event': event_view(event)})
     return event

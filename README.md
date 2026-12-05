@@ -58,6 +58,8 @@ Two buyers competing for the last ticket must pass through the same event lock. 
 
 ## Runtime and source map
 
+The [Teams addendum](Addendum%20A%20-%20Teams.md) defines inherited event access across up to five team levels. A lead can refund orders and see ledger entries for events in their subtree. Lead-created webhooks follow that scope at the time each event fires. [Team management](app/teams.py) · [Event permissions](app/team_access.py)
+
 Compose starts four services. PostgreSQL stores the event catalog, holds, tickets, ledger and webhook queue. A one-shot migration service prepares the schema before Gunicorn starts serving the Flask app. Each Gunicorn process has its own Psycopg connection pool. The worker uses the same application code and polls independently for expired holds and due webhook deliveries. [Compose services](docker-compose.yml) · [Flask entry point](app/__init__.py) · [Connection handling](app/db.py)
 
 | Area | Implementation |
@@ -90,7 +92,7 @@ python3 -m unittest -v checks.test_sale
 python3 -m checks.performance
 ```
 
-The performance checks create disposable test records. The full benchmark seeds one organization with 100 events, 10,000 tickets and 5,000 ledger entries. Each timed operation uses HTTP. See the [agent and test guide](HARNESS.md) and the [organizer rulings and design decisions](DECISIONS.md).
+The performance checks create disposable test records. The full benchmark seeds one organization with 100 events, 10,000 tickets and 5,000 ledger entries. It also measures order and ledger reads as a team lead who can see half of the seeded orders. Each timed operation uses HTTP. See the [agent and test guide](HARNESS.md) and the [organizer rulings and design decisions](DECISIONS.md).
 
 Run `python3 -m checks.checkout_memory` to measure valid single-ticket and multi-type bookings on a disposable, single-worker API. The check measures free checkout, paid checkout, idempotent replay and order retrieval. It samples worker RSS and Python allocations in separate passes and verifies inventory, ticket issuance and ledger totals after each booking.
 
