@@ -50,7 +50,7 @@ PY
 
 ## Architecture
 
-Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process. The API and background worker share the same Python code and Dockerfile. The worker runs hold expiry and webhook delivery independently. Their Python 3.12.16 base is pinned by digest. The build applies Debian package updates and checks the OpenSSL package version against DSA-6682-1. The API and worker connect as `gatehouse_app` on the private Compose network. A one-shot migration service uses a private Unix socket shared with the database. It runs with a read-only filesystem and no network interface beyond loopback. It connects as `postgres` for role setup and legacy ownership transfer, closes that connection, and applies versioned SQL in a new session as `gatehouse_migrator`. The API and worker receive only the runtime credential.
+Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process. The API and background worker share the same Python code and Dockerfile. The worker runs hold expiry and webhook delivery independently. The Dockerfile pins the Python 3.12.16 base by digest, installs Debian security updates, and checks the OpenSSL version against DSA-6682-1. Psycopg uses Debian’s libpq so database connections and webhook HTTPS use the same patched OpenSSL library. The build removes pip and its bundled installer after installing the application dependencies. The API and worker connect as `gatehouse_app` on the private Compose network. A one-shot migration service uses a private Unix socket shared with the database. It runs with a read-only filesystem and no network interface beyond loopback. It connects as `postgres` for role setup and legacy ownership transfer, closes that connection, and applies versioned SQL in a new session as `gatehouse_migrator`. The API and worker receive only the runtime credential.
 
 To upgrade an existing Compose deployment, run `docker compose up -d --build --wait` from its original project directory. Compose reuses its existing data and credential volumes. Grants are applied to the existing tables, including the ledger and migration history.
 
@@ -73,7 +73,7 @@ Run the committed-checkout rehearsal from the repository root:
 python3 -m checks.rehearse
 ```
 
-It clones the current commit locally, assigns a private Compose project and ephemeral host ports, checks startup, restart and volume reset, runs the HTTP suite with short holds and a synthetic webhook receiver, verifies effective privileges for both runtime services, then benchmarks the seven scored routes. Cleanup removes the rehearsal’s project and volumes.
+It clones the current commit locally and assigns a private Compose project and ephemeral host ports. It checks startup, restart and volume reset, verifies database privileges and the installed OpenSSL package on both runtime services, and tests webhook registration across an owner demotion. It then runs the HTTP suite with short holds and a synthetic webhook receiver and benchmarks the seven scored routes. Cleanup removes the rehearsal’s project and volumes.
 
 To also rehearse an in-place upgrade, run `python3 -m checks.rehearse --upgrade` from a clone with the original release in its Git history. It creates a paid ticket on a disposable 16.13 instance, upgrades that volume to 16.16, verifies the session, ticket and migration history, and issues a refund using the restricted runtime role.
 
@@ -85,6 +85,8 @@ python3 -m checks.performance
 ```
 
 The performance checks create disposable test records. The full benchmark seeds one organization with 100 events, 10,000 tickets and 5,000 ledger entries. Each timed operation uses HTTP. See [HARNESS.md](HARNESS.md) for the test map and [DECISIONS.md](DECISIONS.md) for behavior the brief leaves open.
+
+Run `python3 -m checks.checkout_memory` to measure valid single-ticket and multi-type bookings on a disposable, single-worker API. The check measures free checkout, paid checkout, idempotent replay and order retrieval. It samples worker RSS and Python allocations in separate passes and verifies inventory, ticket issuance and ledger totals after each booking.
 
 ### Recorded local run
 

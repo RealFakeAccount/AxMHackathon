@@ -64,7 +64,12 @@ def rehearse(repo, checkout, *, upgrade=False):
             command([*base, "exec", "-T", service, "dpkg", "--compare-versions", package, "ge", "3.5.10-1~deb13u1"])
             tls = command([*base, "exec", "-T", service, "python", "-c", "import ssl; print(ssl.OPENSSL_VERSION)"],
                           capture=True).stdout.strip()
-            print(f"{service}: libssl3t64 {package}, Python TLS {tls}", flush=True)
+            driver = command([*base, "exec", "-T", service, "python", "-c",
+                              "from importlib.util import find_spec\nfrom psycopg import pq\n"
+                              "assert pq.__impl__ == 'python'\n"
+                              "assert all(find_spec(m) is None for m in ('pip', 'ensurepip'))\n"
+                              "print(pq.version_pretty(pq.version()))"], capture=True).stdout.strip()
+            print(f"{service}: libssl3t64 {package}, Python TLS {tls}, system libpq {driver}", flush=True)
         password = secrets.token_urlsafe(32)
         user = client.user("Persistence fixture", password=password)
         org = client.org(user["token"])

@@ -3,12 +3,17 @@ import secrets
 import unittest
 from unittest.mock import patch
 
+from flask import after_this_request
+from psycopg.errors import LockNotAvailable
+
 from app import create_app, webhooks
+from app.db import connection
 
 
 class WebhookAuthorization(unittest.TestCase):
     def test_registration_and_owner_demotion_commit_order(self):
         app = create_app()
+        app.testing = True
         client = app.test_client()
 
         def register():
@@ -24,14 +29,24 @@ class WebhookAuthorization(unittest.TestCase):
         response = client.post("/api/orgs", headers=creator_headers,
                                json={"name": "Webhook fixture", "slug": secrets.token_hex(12)})
         self.assertEqual(response.status_code, 201)
-        org = "/api/orgs/" + response.json["org"]["id"]
+        org_id = response.json["org"]["id"]
+        org = "/api/orgs/" + org_id
         response = client.post(org + "/members", headers=creator_headers,
                                json={"email": backup["email"], "role": "owner"})
         self.assertEqual(response.status_code, 201)
         hooks = org + "/webhooks"
         payload = {"url": "https://fixture.example.test/receive", "events": ["order.paid"]}
 
-        with patch.object(webhooks, "_destination"):
+        def check_lock_at_commit(url, deadline):
+            @after_this_request
+            def check_lock(response):
+                # Just before the app commits, a separate transaction must still see
+                # the org write lock. A foreign-key insert alone permits FOR SHARE.
+                with self.assertRaises(LockNotAvailable), connection() as observer:
+                    observer.execute("SELECT id FROM orgs WHERE id=%s FOR SHARE NOWAIT", (org_id,))
+                return response
+
+        with patch.object(webhooks, "_destination", side_effect=check_lock_at_commit):
             saved = client.post(hooks, headers=creator_headers, json=payload)
         self.assertEqual(saved.status_code, 201)
 
