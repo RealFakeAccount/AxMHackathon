@@ -29,9 +29,9 @@ def rehearse(repo, checkout, *, upgrade=False):
     base = ["docker", "compose", "-p", project, "-f", "docker-compose.yml"]
     overlay = base + ["-f", "checks/compose.receiver.yml"]
 
-    def command(args, *, timeout=120, capture=False, check=True):
+    def command(args, *, timeout=120, capture=False, check=True, stdin_text=None):
         return subprocess.run(args, cwd=checkout, env=env, timeout=timeout,
-                              capture_output=capture, text=True, check=check)
+                              capture_output=capture, text=True, check=check, input=stdin_text)
 
     def endpoint(service, port, args=base):
         target = command([*args, "port", service, str(port)], capture=True).stdout.strip().splitlines()[0]
@@ -58,6 +58,13 @@ def rehearse(repo, checkout, *, upgrade=False):
         if elapsed >= 60:
             raise AssertionError("Startup exceeded 60 s")
         verify_runtime(command, base)
+        for service in ("api", "worker"):
+            package = command([*base, "exec", "-T", service, "dpkg-query", "-W", "-f=${Version}", "libssl3t64"],
+                              capture=True).stdout.strip()
+            command([*base, "exec", "-T", service, "dpkg", "--compare-versions", package, "ge", "3.5.10-1~deb13u1"])
+            tls = command([*base, "exec", "-T", service, "python", "-c", "import ssl; print(ssl.OPENSSL_VERSION)"],
+                          capture=True).stdout.strip()
+            print(f"{service}: libssl3t64 {package}, Python TLS {tls}", flush=True)
         password = secrets.token_urlsafe(32)
         user = client.user("Persistence fixture", password=password)
         org = client.org(user["token"])
@@ -81,6 +88,8 @@ def rehearse(repo, checkout, *, upgrade=False):
         env["GATEHOUSE_URL"] = client.base
         env["GATEHOUSE_RECEIVER_URL"] = endpoint("receiver", 8090, overlay)
         env["GATEHOUSE_RECEIVER_PORT"] = env["GATEHOUSE_RECEIVER_URL"].rsplit(":", 1)[-1]
+        component = checkout / "checks/webhook_authorization.py"
+        command([*overlay, "exec", "-T", "api", "python", "-"], stdin_text=component.read_text())
         command([sys.executable, "-m", "unittest", "discover", "-v", "-s", "checks", "-t", "."], timeout=200)
         command([sys.executable, "-m", "checks.performance", "--seeded"], timeout=120)
         logs = command([*overlay, "logs", "--no-color", "api", "worker"], capture=True).stdout

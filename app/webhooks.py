@@ -18,6 +18,7 @@ from flask import Blueprint
 
 from .common import auth, body, fail, member, no_body, owner, page, uid, utc
 from .db import connection, db
+from .identity import lock_org
 
 bp = Blueprint("webhooks", __name__)
 EVENTS = {"order.paid", "order.refunded", "ticket.checked_in", "waitlist.promoted", "event.cancelled"}
@@ -90,8 +91,8 @@ def _hook_json(row):
 
 @bp.post("/orgs/<org_id>/webhooks")
 def create(org_id):
-    conn = db()
-    owner(member(conn, org_id, auth(conn)["id"]))
+    with connection() as preflight:
+        owner(member(preflight, org_id, auth(preflight)["id"]))
     values = body({"url", "events"}, {"url", "events"})
     events = values["events"]
     if (not isinstance(events, list) or not events
@@ -101,6 +102,10 @@ def create(org_id):
         _destination(values["url"], time.monotonic() + TIMEOUT)
     except InvalidDestination:
         fail(400, message="Invalid webhook destination.")
+    # Membership changes take this same lock. Recheck after DNS and keep the lock through commit.
+    conn = db()
+    lock_org(conn, org_id)
+    owner(member(conn, org_id, auth(conn)["id"]))
     secret = secrets.token_urlsafe(32)
     hook = conn.execute(
         """INSERT INTO webhooks (org_id, url, events, secret) VALUES (%s,%s,%s,%s)
