@@ -1,0 +1,94 @@
+# Gatehouse
+
+Gatehouse is a multi-tenant ticketing API. Organizers publish events and ticket types, buyers reserve and pay for tickets, and venue staff check attendees in. The API listens on port 8080.
+
+## Run
+
+From the repository root, run:
+
+```sh
+docker compose up
+```
+
+In another terminal, check readiness:
+
+```sh
+curl -fsS http://localhost:8080/api/health
+# {"status":"ok"}
+```
+
+Compose builds the Python services, initializes PostgreSQL, generates a database credential and runs the schema migrations. Named volumes retain data and credentials across restarts. On a disposable instance, `docker compose down -v` removes both volumes and the next startup creates an empty database.
+
+## A complete sale
+
+With Gatehouse running, this example uses the standalone HTTP client shipped with the checks. Run it from the repository root using Python 3.9 or later.
+
+```sh
+python3 - <<'PY'
+from uuid import uuid4
+from checks.client import Client
+
+api = Client()
+organizer = api.user("Venue owner")["token"]
+buyer = api.user("Ticket buyer")["token"]
+org = api.org(organizer)["id"]
+show = api.event(org, organizer)["id"]
+admission = api.ticket_type(org, show, organizer, price_cents=2500)["id"]
+api.publish(org, show, organizer)
+
+purchase = api.expect(201, "POST", f"/api/events/{show}/orders",
+                      {"items": [{"ticket_type_id": admission, "quantity": 1}]},
+                      buyer, {"Idempotency-Key": uuid4().hex})
+order_id = purchase["order"]["id"]
+sale = api.expect(200, "POST", f"/api/orders/{order_id}/pay",
+                  {"card_number": "4242424242424242"}, buyer)
+ledger = api.expect(200, "GET", f"/api/orgs/{org}/ledger", token=organizer)
+print(sale["order"]["status"], len(sale["tickets"]), ledger["summary"]["net_cents"])
+PY
+# paid 1 2500
+```
+
+## Architecture
+
+Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process. The API and background worker share the same Python code and Dockerfile. The worker runs hold expiry and webhook delivery independently. The application database role can create and use the application schema. PostgreSQL is reachable on the private Compose network.
+
+| Module | Responsibility |
+| --- | --- |
+| `app/identity.py`, `app/common.py` | Accounts, expiring bearer sessions, memberships, tenant visibility, common errors and signed keyset cursors |
+| `app/catalog.py` | Event publication, time-zone conversion, ticket types and availability |
+| `app/commerce.py`, `app/inventory.py` | Orders, idempotent responses, inventory holds, ticket issuance, refunds, ledger and FIFO promotion |
+| `app/attendees.py` | Check-in, search, CSV import/export and covers |
+| `app/webhooks.py`, `app/worker.py` | Transactional delivery records, network policy, signing, attempts and retry scheduling |
+| `db/`, `app/migrate.py` | Schema, constraints, indexes, database bootstrap and versioned migrations |
+
+Every operation that changes an event’s inventory takes a lock on its event row. Availability, orders, ticket issuance, money and pending webhook deliveries change within the same transaction. An allocation constraint prevents reserved and issued tickets from exceeding capacity. A unique payment index adds a second guard against duplicate charges. Refunds and expiry promote the FIFO waitlist before released inventory becomes publicly available.
+
+## Verification
+
+Run the committed-checkout rehearsal from the repository root:
+
+```sh
+python3 -m checks.rehearse
+```
+
+It clones the current commit locally, assigns a private Compose project and ephemeral host ports, checks startup, restart and volume reset, runs the HTTP suite with short holds and a synthetic webhook receiver, then benchmarks the seven scored routes. Cleanup removes the rehearsal’s project and volumes.
+
+For a quick check against the running development service:
+
+```sh
+python3 -m unittest -v checks.test_sale
+python3 -m checks.performance
+```
+
+The performance checks create disposable test records. The full benchmark seeds one organization with 100 events, 10,000 tickets and 5,000 ledger entries. Each timed operation uses HTTP. See [HARNESS.md](HARNESS.md) for the test map and [DECISIONS.md](DECISIONS.md) for behavior the brief leaves open.
+
+## Configuration and limits
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ORDER_HOLD_SECONDS` | 600 | Lifetime of a pending order |
+| `WEBHOOK_RETRY_BASE_SECONDS` | 2 | Initial retry delay in seconds |
+| `WEBHOOK_ALLOWED_HOSTS` | empty | Exact, case-insensitive hostnames exempt from the private-address restriction |
+| `GATEHOUSE_API_PORT` | 8080 | Host loopback port used by Compose |
+
+Payments follow the organizer’s mock-card contract. Inventory writes to one popular event serialize. Webhook delivery can repeat after an uncertain acknowledgment, so consumers should deduplicate using the signed event ID. Deployment latency depends on host resources and the image cache. The local checks cover the kickoff brief. Organizers run the hidden suite and provide any subsequent addenda.

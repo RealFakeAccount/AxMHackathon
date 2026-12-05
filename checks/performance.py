@@ -17,19 +17,20 @@ from checks.client import Client
 CLIENTS = 50
 
 
-def burst(base, method, path, token=None, body=None, *, rounds=1):
+def burst(base, method, requests, *, rounds=1):
     url = urlsplit(base)
-    payload = json.dumps(body).encode() if body else None
     start = threading.Barrier(CLIENTS, timeout=15)
 
-    def exercise(_):
+    def exercise(request):
+        path, token, body = request
+        payload = json.dumps(body).encode() if body else None
         conn = http.client.HTTPConnection(url.hostname, url.port, timeout=12)
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
         samples = []
         try:
-            for wave in range(rounds):
+            for _ in range(rounds):
                 if method == "POST":
                     headers["Idempotency-Key"] = uuid.uuid4().hex
                 start.wait()
@@ -49,7 +50,7 @@ def burst(base, method, path, token=None, body=None, *, rounds=1):
         return samples
 
     with ThreadPoolExecutor(max_workers=CLIENTS) as pool:
-        results = [sample for client_samples in pool.map(exercise, range(CLIENTS)) for sample in client_samples]
+        results = [sample for client_samples in pool.map(exercise, requests) for sample in client_samples]
     times = sorted(elapsed for elapsed, _ in results)
     p95 = times[math.ceil(0.95 * len(times)) - 1]
     return p95, statistics.median(times), [value for _, value in results]
@@ -59,7 +60,9 @@ def run(seed, rounds):
     client = Client()
     user = client.user("Load buyer")
     token = user["token"]
-    org = client.org(token)["id"]
+    buyer_tokens = [client.user("Load buyer")["token"] for _ in range(CLIENTS)]
+    organization = client.org(token)
+    org = organization["id"]
     event = client.event(org, token)["id"]
     capacity = 20000 if seed else CLIENTS
     kind = client.ticket_type(org, event, token, quantity=capacity)["id"]
@@ -85,7 +88,7 @@ def run(seed, rounds):
         ]
     failures = []
     for name, path, auth, field in reads:
-        p95, median, results = burst(client.base, "GET", path, auth, rounds=rounds)
+        p95, median, results = burst(client.base, "GET", [(path, auth, None)] * CLIENTS, rounds=rounds)
         for value in results:
             assert field in value
             if field == "items" or field == "summary":
@@ -97,14 +100,33 @@ def run(seed, rounds):
             failures.append(name)
     before = client.expect(200, "GET", f"/api/events/{event}")["ticket_types"][0]["remaining"]
     write_rounds = rounds if seed else 1
-    p95, median, results = burst(client.base, "POST", f"/api/events/{event}/orders", token,
-                                 {"items": [{"ticket_type_id": kind, "quantity": 1}]}, rounds=write_rounds)
+    body = {"items": [{"ticket_type_id": kind, "quantity": 1}]}
+    orders = [(f"/api/events/{event}/orders", buyer, body) for buyer in buyer_tokens]
+    p95, median, results = burst(client.base, "POST", orders, rounds=write_rounds)
     assert len({r["order"]["id"] for r in results}) == CLIENTS * write_rounds
     after = client.expect(200, "GET", f"/api/events/{event}")["ticket_types"][0]["remaining"]
     assert before - after == CLIENTS * write_rounds
     print(f"{'order creation':16s} n={len(results):3d} p50={median:6.1f} ms p95={p95:6.1f} ms", flush=True)
     if p95 >= 500:
         failures.append("order creation")
+    if seed:
+        events = client.expect(200, "GET", "/api/events?limit=100&org=" + organization["slug"])["items"]
+        others = [e for e in events if e["id"] != event]
+        assert len(others) == 99
+        orders = []
+        remaining = {}
+        for other, buyer in zip(others, buyer_tokens):
+            detail_path = "/api/events/" + other["id"]
+            tt = client.expect(200, "GET", detail_path)["ticket_types"][0]
+            orders.append((detail_path + "/orders", buyer, {"items": [{"ticket_type_id": tt["id"], "quantity": 1}]}))
+            remaining[detail_path] = tt["remaining"]
+        spread_p95, median, results = burst(client.base, "POST", orders)
+        assert len({r["order"]["id"] for r in results}) == CLIENTS
+        for detail_path, original in remaining.items():
+            assert client.expect(200, "GET", detail_path)["ticket_types"][0]["remaining"] == original - 1
+        print(f"{'spread orders':16s} n={len(results):3d} p50={median:6.1f} ms p95={spread_p95:6.1f} ms", flush=True)
+        if spread_p95 >= 500:
+            failures.append("spread orders")
     if failures:
         raise SystemExit("p95 above target: " + ", ".join(failures))
 
