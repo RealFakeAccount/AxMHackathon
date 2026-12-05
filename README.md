@@ -82,6 +82,22 @@ python3 -m checks.performance
 
 The performance checks create disposable test records. The full benchmark seeds one organization with 100 events, 10,000 tickets and 5,000 ledger entries. Each timed operation uses HTTP. See [HARNESS.md](HARNESS.md) for the test map and [DECISIONS.md](DECISIONS.md) for behavior the brief leaves open.
 
+### Recorded local run
+
+On December 5, 2026, the clean-clone rehearsal passed 23 HTTP tests in 46.37 seconds using the application and checks now at `865016b`. With Docker image layers cached and fresh database volumes, Gatehouse reported ready in 5.26 seconds. The rehearsal verified session and organization persistence across restart, state reset after volume removal, and webhook retry continuity across a worker restart.
+
+| Route | p95 with 50 concurrent clients |
+| --- | ---: |
+| Public event list | 27.5 ms |
+| Public event detail | 33.6 ms |
+| Order detail | 30.5 ms |
+| Organization orders | 41.8 ms |
+| Attendees | 48.6 ms |
+| Ledger | 36.4 ms |
+| Order creation, one event | 121.0 ms |
+
+Each route had 200 timed requests on the seeded fixture. A separate burst of 50 orders across 50 events recorded a p95 of 64.1 ms. These measurements came from the local Docker Desktop environment.
+
 ## Configuration and limits
 
 | Setting | Default | Effect |
