@@ -210,7 +210,7 @@ def _decode_cursor(conn, cursor):
         fail(400)
 
 
-def page(conn, select_sql, params=(), *, serialize=None):
+def pagination(conn):
     raw_limit = request.args.get("limit", "50")
     if not re.fullmatch(r"[0-9]+", raw_limit):
         fail(400)
@@ -218,12 +218,17 @@ def page(conn, select_sql, params=(), *, serialize=None):
     if not digits:
         fail(400)
     limit = min(100, int(digits[:3])) if len(digits) < 4 else 100
+    cursor = _decode_cursor(conn, request.args["cursor"]) if "cursor" in request.args else None
+    return limit, cursor
+
+
+def page(conn, select_sql, params=(), *, serialize=None, bounds=None):
+    limit, cursor = bounds if bounds is not None else pagination(conn)
     sql = f"SELECT * FROM ({select_sql}) AS listing"
     values = list(params)
-    if "cursor" in request.args:
-        timestamp, row_id = _decode_cursor(conn, request.args["cursor"])
+    if cursor is not None:
         sql += " WHERE (listing.created_at, listing.id) > (%s, %s)"
-        values.extend((timestamp, row_id))
+        values.extend(cursor)
     rows = conn.execute(sql + " ORDER BY listing.created_at, listing.id LIMIT %s",
                         (*values, limit + 1)).fetchall()
     cursor = _encode_cursor(conn, rows[limit - 1]) if len(rows) > limit else None

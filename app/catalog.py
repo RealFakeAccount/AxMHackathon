@@ -6,7 +6,7 @@ from flask import Blueprint, request
 
 from . import seats
 from .common import (APIError, EVENT_FIELDS, MAX_PER_ORDER, RESOURCE_ID, auth, body, fail,
-                     no_body, org_event, page, text_value, utc)
+                     no_body, org_event, page, pagination, text_value, utc)
 from .db import db
 from .team_access import access, access_for_write, scoped_event
 
@@ -316,19 +316,33 @@ def public_event(event_id):
     return detail(conn, row, public=True)
 
 
+def seat_map_event(conn, event_id, type_id, *, lock=False):
+    query = """SELECT e.id,e.org_id,e.tax_rate_bps,t.created_at FROM events e JOIN ticket_types t ON t.event_id=e.id
+               WHERE e.status='published' AND e.id=%s AND t.id=%s"""
+    event = conn.execute(query + (" FOR NO KEY UPDATE OF e" if lock else ""), (event_id, type_id)).fetchone()
+    if not event:
+        fail(404)
+    return event
+
+
 @bp.get("/events/<event_id>/ticket-types/<type_id>/seats")
 def seat_map(event_id, type_id):
     conn = db()
-    # The event lock lets expiry, FIFO promotion and the returned page describe one point in time.
-    event = conn.execute("""SELECT e.id,e.org_id,e.tax_rate_bps,t.created_at FROM events e
-                            JOIN ticket_types t ON t.event_id=e.id
-                            WHERE e.status='published' AND e.id=%s AND t.id=%s FOR NO KEY UPDATE OF e""",
-                         (event_id, type_id)).fetchone()
-    if not event:
-        fail(404)
-    refresh_expirations(conn, event)
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    event = seat_map_event(conn, event_id, type_id)
+    bounds = pagination(conn)
+    due = conn.execute("""SELECT 1 FROM orders WHERE event_id=%s AND status='pending'
+                          AND expires_at<=statement_timestamp() LIMIT 1""", (event_id,)).fetchone()
+    if due:
+        # Expiry performs FIFO promotion. Recheck publication under the event lock
+        # so a cancellation that committed since the read snapshot takes effect.
+        conn.commit()
+        conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE")
+        event = seat_map_event(conn, event_id, type_id, lock=True)
+        refresh_expirations(conn, event)
     return page(conn, """SELECT s.position AS id,%s::timestamptz AS created_at,s.label,
                          CASE WHEN s.order_id IS NULL THEN 'available' WHEN o.status='pending' THEN 'held'
                               ELSE 'sold' END AS status FROM reserved_seats s
                          LEFT JOIN orders o ON o.id=s.order_id WHERE s.ticket_type_id=%s""",
-                (event["created_at"], type_id), serialize=lambda row: {"label": row["label"], "status": row["status"]})
+                (event["created_at"], type_id), bounds=bounds,
+                serialize=lambda row: {"label": row["label"], "status": row["status"]})

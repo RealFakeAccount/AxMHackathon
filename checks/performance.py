@@ -71,6 +71,28 @@ def seed_teams(client, org, owner, event):
     return lead["token"], other
 
 
+def seated_promo_burst(client, org, owner, buyers):
+    event = client.event(org, owner, tax_rate_bps=1000)["id"]
+    admin = f"/api/orgs/{org}/events/{event}"
+    labels = [f"B-{i}" for i in range(len(buyers))]
+    kind = client.expect(201, "POST", admin + "/ticket-types",
+                         {"name": "Balcony", "seats": labels, "price_cents": 101, "fee_cents": 9}, owner)["ticket_type"]
+    client.expect(201, "POST", admin + "/promo-codes",
+                  {"code": "HALF", "discount_type": "percent", "discount_value": 50, "max_redemptions": len(buyers)}, owner)
+    client.publish(org, event, owner)
+    requests = [(f"/api/events/{event}/orders", buyer,
+                 {"items": [{"ticket_type_id": kind["id"], "seats": [label]}], "promo_code": "half"})
+                for buyer, label in zip(buyers, labels)]
+    p95, median, replies = burst(client.base, "POST", requests)
+    assert len({r["order"]["id"] for r in replies}) == len(buyers)
+    assert all(r["order"]["total_cents"] == 66 and r["order"]["status"] == "pending" for r in replies)
+    path = f"/api/events/{event}/ticket-types/{kind['id']}/seats?limit=100"
+    assert client.expect(200, "GET", path)["items"] == [{"label": label, "status": "held"} for label in labels]
+    assert client.expect(200, "GET", admin + "/promo-codes", token=owner)["items"][0]["redemptions"] == len(buyers)
+    print(f"{'seated promo':16s} n={len(replies):3d} p50={median:6.1f} ms p95={p95:6.1f} ms", flush=True)
+    return p95
+
+
 def run(seed, rounds):
     client = Client()
     user = client.user("Load buyer")
@@ -148,6 +170,8 @@ def run(seed, rounds):
         print(f"{'spread orders':16s} n={len(results):3d} p50={median:6.1f} ms p95={spread_p95:6.1f} ms", flush=True)
         if spread_p95 >= 500:
             failures.append("spread orders")
+        if seated_promo_burst(client, org, token, buyer_tokens) >= 500:
+            failures.append("seated promo")
     if failures:
         raise SystemExit("p95 above target: " + ", ".join(failures))
 

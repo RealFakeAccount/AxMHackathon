@@ -81,7 +81,7 @@ docker compose stop api worker
 docker compose up -d --wait
 ```
 
-Compose reuses the existing data and credential volumes. Once Teams is in use, deploy and roll back the API and worker as a pair using releases that understand team permissions.
+Compose reuses the existing data and credential volumes. Deploy the API and worker together. After Addendum B has processed sales or transfers, any rollback must use a version that understands captured prices, seat assignments, code redaction and team permissions. Older order readers can expose a transferred ticket’s live admission code to its previous holder.
 
 ## Verification
 
@@ -102,7 +102,7 @@ python3 -m unittest -v checks.test_sale
 python3 -m checks.performance
 ```
 
-The performance checks create disposable test records. The full benchmark seeds one organization with 100 events, 10,000 tickets and 5,000 ledger entries. It also measures order and ledger reads as a team lead who can see half of the seeded orders. Each timed operation uses HTTP. See the [harness overview](harness/README.md) and the [organizer rulings and design decisions](DECISIONS.md).
+The performance checks create disposable test records. The full benchmark seeds one organization with 100 events, 10,000 tickets and 5,000 ledger entries. It also measures order and ledger reads as a team lead who can see half of the seeded orders. After the scored workload, 50 buyers claim distinct seats at one event using the same limited promo. The check verifies ticket prices, held seats and the redemption count. Each timed operation uses HTTP. See the [harness overview](harness/README.md) and the [organizer rulings and design decisions](DECISIONS.md).
 
 Run `python3 -m checks.checkout_memory` to measure valid single-ticket and multi-type bookings on a disposable, single-worker API. The check measures free checkout, paid checkout, idempotent replay and order retrieval. It samples worker RSS and Python allocations in separate passes and verifies inventory, ticket issuance and ledger totals after each booking.
 
@@ -147,4 +147,4 @@ The highest worker RSS observed during a measured request was 50.07 MiB. RSS gro
 | `WEBHOOK_ALLOWED_HOSTS` | empty | Exact, case-insensitive hostnames exempt from the private-address restriction |
 | `GATEHOUSE_API_PORT` | 8080 | Host loopback port used by Compose |
 
-Payments follow the organizer’s mock-card contract. Inventory writes to one popular event serialize. Webhook delivery can repeat after an uncertain acknowledgment, so consumers should deduplicate using the signed event ID. Deployment latency depends on host resources and the image cache. The local checks cover the kickoff brief and Teams addendum. Organizers run the hidden suite.
+Payments follow the organizer’s mock-card contract. Seated and promo checkouts serialize inventory changes per event. Eligible free general-admission orders can prepare tickets in parallel. Webhook delivery can repeat after an uncertain acknowledgment, so consumers should deduplicate using the signed event ID. Deployment latency depends on host resources and the image cache. The local checks cover the kickoff brief and both addenda. Organizers run the hidden suite.

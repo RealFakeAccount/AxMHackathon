@@ -2,14 +2,15 @@
 import hashlib
 import json
 import re
+from itertools import chain
 
-from flask import Blueprint, request
+from flask import Blueprint, Response, request
 from psycopg import Rollback
 from psycopg.types.json import Jsonb
 
 from . import inventory, promos, seats
 from .common import MAX_PER_ORDER, auth, body, fail, no_body, owner, page
-from .db import db
+from .db import connection, db
 from .team_access import access, access_for_write, scoped_event
 
 bp = Blueprint('commerce', __name__)
@@ -322,23 +323,42 @@ def get_order(order_id):
             'tickets': [inventory.ticket_json(t, show_code=staff_view or t['held']) for t in tickets]}
 
 
+def _buyer_order_page():
+    with connection() as conn:
+        conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        user = auth(conn)
+        listing = page(conn, 'SELECT id,created_at FROM orders WHERE user_id=%s', (user['id'],),
+                       serialize=lambda row: row['id'])
+        yield '{"items":['
+        for index, order_id in enumerate(listing['items']):
+            if index:
+                yield ','
+            order = inventory.order_json(inventory.read_order(conn, order_id))
+            # Append the ticket array to this order's JSON object. Each order's
+            # line items are serialized before fetching its first ticket batch.
+            yield json.dumps(order, separators=(',', ':'))[:-1] + ',"tickets":['
+            with conn.cursor(name='buyer_order_tickets') as cur:
+                cur.execute('''SELECT *, lower(holder_email)=lower(%s) AS held FROM tickets
+                               WHERE order_id=%s ORDER BY created_at,id''', (user['email'], order_id))
+                separator = ''
+                while rows := cur.fetchmany(64):
+                    tickets = (json.dumps(inventory.ticket_json(row, show_code=row['held']),
+                                          separators=(',', ':')) for row in rows)
+                    yield separator + ','.join(tickets)
+                    separator = ','
+            yield ']}'
+        yield '],"next_cursor":' + json.dumps(listing['next_cursor']) + '}'
+
+
 @bp.get('/me/orders')
 def my_orders():
-    conn = db()
-    conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
-    user = auth(conn)
-    result = page(conn, inventory.ORDER_SELECT + ' WHERE o.user_id=%s', (user['id'],), serialize=inventory.order_json)
-    tickets_by_order = {}
-    for order in result['items']:
-        order['tickets'] = []
-        tickets_by_order[order['id']] = order['tickets']
-    if tickets_by_order:
-        tickets = conn.execute('''SELECT *, lower(holder_email)=lower(%s) AS held FROM tickets
-                                  WHERE order_id=ANY(%s) ORDER BY order_id,created_at,id''',
-                               (user['email'], list(tickets_by_order)))
-        for ticket in tickets:
-            tickets_by_order[ticket['order_id']].append(inventory.ticket_json(ticket, show_code=ticket['held']))
-    return result
+    stream = _buyer_order_page()
+    # Authenticate and validate pagination before sending headers. Closing the
+    # response also closes the cursor and returns this snapshot's connection.
+    header = next(stream)
+    response = Response(chain((header,), stream), mimetype='application/json')
+    response.call_on_close(stream.close)
+    return response
 
 
 @bp.get('/me/tickets')

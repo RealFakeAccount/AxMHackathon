@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from checks.client import Client
@@ -57,10 +57,12 @@ class TicketTransfers(unittest.TestCase):
         self.move(ticket, self.buyer, "invalid", 400)
         moved = self.move(ticket, self.buyer, email.upper())["ticket"]
         self.assertNotIn("code", moved)
+        self.assertEqual(moved["holder_name"], email)
+        self.assertNotIn(self.recipient["user"]["name"], json.dumps(moved))
         current = self.read(ticket, self.recipient)
         self.assertEqual(moved, {k: v for k, v in current.items() if k != "code"})
         self.assertEqual((current["holder_name"], current["holder_email"], current["transfer_count"]),
-                         ("Recipient", email, 1))
+                         (email, email, 1))
         self.assertNotEqual(current["code"], ticket["code"])
         self.api.expect(404, "GET", self.path(ticket), token=self.buyer["token"])
         self.api.expect(404, "POST", self.manage + "/check-in", {"code": ticket["code"]}, self.owner["token"])
@@ -78,7 +80,7 @@ class TicketTransfers(unittest.TestCase):
         self.assertEqual(attendees["items"], [current, other])
         export = self.api.expect(200, "GET", self.manage + "/attendees.csv", token=self.owner["token"])
         row = next(r for r in csv.DictReader(io.StringIO(export.decode())) if r["ticket_id"] == ticket["id"])
-        self.assertEqual((row["name"], row["email"]), ("Recipient", email))
+        self.assertEqual((row["name"], row["email"]), (email, email))
         self.api.expect(200, "POST", self.manage + "/check-in", {"code": current["code"]}, self.owner["token"])
         self.assertEqual(self.move(ticket, self.recipient, self.buyer["user"]["email"], 409)["error"]["code"],
                          "ticket_checked_in")
@@ -88,7 +90,7 @@ class TicketTransfers(unittest.TestCase):
         original = self.issue()
         ticket = original["tickets"][0]
         email = uuid4().hex + "@example.test"
-        self.move(ticket, self.buyer, email)
+        self.assertEqual(self.move(ticket, self.buyer, email)["ticket"]["holder_name"], email)
         new = self.api.expect(201, "POST", "/api/auth/register", {"email": email, "name": "New", "password": uuid4().hex})
         self.assertEqual(self.read(ticket, new)["holder_email"], email)
         self.move(ticket, new, self.buyer["user"]["email"])
@@ -98,6 +100,58 @@ class TicketTransfers(unittest.TestCase):
         self.move(ticket, self.buyer, self.recipient["user"]["email"])
         self.assertEqual(self.read(ticket, self.recipient)["transfer_count"], 3)
         self.assertEqual(self.move(ticket, self.recipient, email, 409)["error"]["code"], "transfer_limit_reached")
+
+    def test_buyer_order_stream_preserves_tickets_across_batch_and_page_boundaries(self):
+        self.api.expect(200, "PATCH", self.manage + "/ticket-types/" + self.tt["id"],
+                        {"quantity": 70, "max_per_order": 70}, self.owner["token"])
+        first = self.issue(66)
+        self.cart["items"][0]["quantity"] = 1
+        self.headers = {"Idempotency-Key": uuid4().hex}
+        second = self.buy()
+        moved = self.move(first["tickets"][64], self.buyer, self.recipient["user"]["email"])["ticket"]
+        req = Request(self.api.base + "/api/me/orders?limit=1",
+                      headers={"Authorization": "Bearer " + self.buyer["token"]})
+        with urlopen(req, timeout=10) as response:
+            self.assertEqual(response.headers.get_content_type(), "application/json")
+            first_page = json.load(response)
+        expected = list(first["tickets"])
+        expected[64] = moved
+        self.assertEqual(first_page["items"], [{**first["order"], "tickets": expected}])
+        self.assertIsInstance(first_page["next_cursor"], str)
+        next_path = "/api/me/orders?limit=1&cursor=" + first_page["next_cursor"]
+        second_page = self.api.expect(200, "GET", next_path, token=self.buyer["token"])
+        self.assertEqual(second_page, {"items": [{**second["order"], "tickets": second["tickets"]}],
+                                      "next_cursor": None})
+        both = self.api.expect(200, "GET", "/api/me/orders?limit=2", token=self.buyer["token"])
+        self.assertEqual(both["items"], first_page["items"] + second_page["items"])
+        self.api.expect(400, "GET", next_path, token=self.recipient["token"])
+
+    def test_invalid_destination_keeps_holder_and_active_code(self):
+        ticket = self.issue()["tickets"][0]
+        for email in ("pat@example..com", "pat@-bad.example", "p..at@example.com", "p,at@example.com"):
+            self.assertEqual(self.move(ticket, self.buyer, email, 400)["error"]["code"], "validation_error")
+        self.assertEqual(self.read(ticket, self.buyer), ticket)
+
+    def test_transferred_code_follows_staff_team_scope(self):
+        base = f"/api/orgs/{self.org}"
+        staff = self.api.user("Staff")
+        self.api.expect(201, "POST", base + "/members", {"email": staff["user"]["email"], "role": "staff"},
+                        self.owner["token"])
+        covered, hidden = [self.api.expect(201, "POST", base + "/teams", {"name": name}, self.owner["token"])
+                           ["team"]["id"] for name in ("Music", "Sports")]
+        self.api.expect(201, "POST", f"{base}/teams/{covered}/members",
+                        {"user_id": staff["user"]["id"], "role": "member"}, self.owner["token"])
+        self.api.expect(200, "PATCH", self.manage, {"team_id": covered}, self.owner["token"])
+        order = self.issue()
+        ticket = order["tickets"][0]
+        self.move(ticket, self.buyer, self.recipient["user"]["email"])
+        current = self.read(ticket, self.recipient)
+        order_path = "/api/orders/" + order["order"]["id"]
+        self.assertEqual(self.api.expect(200, "GET", order_path, token=staff["token"])["tickets"], [current])
+        self.api.expect(404, "GET", self.path(ticket), token=staff["token"])
+        self.api.expect(200, "PATCH", self.manage, {"team_id": hidden}, self.owner["token"])
+        self.api.expect(404, "GET", order_path, token=staff["token"])
+        self.api.expect(404, "GET", self.manage + "/attendees", token=staff["token"])
 
     def test_draft_import_transfer_closed(self):
         email = self.buyer["user"]["email"]
@@ -196,6 +250,7 @@ class TicketTransfers(unittest.TestCase):
             time.sleep(0.1)
         self.assertTrue(records)
         raw = base64.b64decode(records[0]["raw"])
+        self.assertNotIn(self.recipient["user"]["name"].encode(), raw)
         self.assertNotIn(ticket["code"].encode(), raw)
         self.assertNotIn(current["code"].encode(), raw)
         payload = json.loads(raw)

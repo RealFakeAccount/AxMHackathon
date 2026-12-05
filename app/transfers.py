@@ -1,4 +1,7 @@
 """Ticket holder access and atomic admission-code rotation."""
+import ipaddress
+import re
+
 from flask import Blueprint
 
 from . import inventory, webhooks
@@ -7,6 +10,33 @@ from .db import db
 from .identity import email_value
 
 bp = Blueprint("transfers", __name__)
+
+
+def recipient_email(value):
+    email = email_value(value)
+    local, domain = email.rsplit("@", 1)
+    # A transfer gives the destination exclusive access to the admission code.
+    # Check mailbox syntax without depending on DNS or an existing account.
+    atom = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~\-\u0080-\U0010ffff]+"
+    quoted = r'"(?:[^"\\\x00-\x1f\x7f]|\\[\x21-\x7e])*"'
+    if not email.isprintable() or len(local.encode()) > 64 or not re.fullmatch(
+        rf"(?:{atom}(?:\.{atom})*|{quoted})", local
+    ):
+        fail(400)
+    try:
+        if domain.startswith("[") and domain.endswith("]"):
+            literal = domain[1:-1]
+            if literal.startswith("ipv6:"):
+                ipaddress.IPv6Address(literal[5:])
+            else:
+                ipaddress.IPv4Address(literal)
+        else:
+            labels = domain.encode("idna").decode("ascii").split(".")
+            if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+                fail(400)
+    except (ValueError, UnicodeError):
+        fail(400)
+    return email
 
 
 def held_ticket(conn, ticket_id, email, *, lock=False):
@@ -30,7 +60,7 @@ def transfer(ticket_id):
     conn = db()
     user = auth(conn)
     ticket = held_ticket(conn, ticket_id, user["email"])
-    recipient = email_value(body({"to_email"}, {"to_email"})["to_email"])
+    recipient = recipient_email(body({"to_email"}, {"to_email"})["to_email"])
     if recipient == user["email"].lower():
         fail(400)
 
@@ -50,8 +80,7 @@ def transfer(ticket_id):
     if ticket["transfer_count"] >= 3:
         fail(409, "transfer_limit_reached")
     updated = conn.execute("""
-        UPDATE tickets SET holder_email=%(email)s,
-            holder_name=COALESCE((SELECT name FROM users WHERE email=%(email)s), %(email)s),
+        UPDATE tickets SET holder_email=%(email)s, holder_name=%(email)s,
             code=DEFAULT, transfer_count=transfer_count+1
         WHERE id=%(id)s RETURNING *
     """, {"id": ticket_id, "email": recipient}).fetchone()

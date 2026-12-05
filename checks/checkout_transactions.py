@@ -74,6 +74,52 @@ class CheckoutTransactions(unittest.TestCase):
         self.assertGreater(seconds, 0, "Request reached the lock after the deadline")
         time.sleep(seconds + .03)
 
+    def test_seat_map_only_locks_the_event_for_a_valid_page_with_due_holds(self):
+        kind = self.create(self.manage + "/ticket-types", {"name": "Balcony", "price_cents": 100,
+                                                            "seats": ["B-3"]})["ticket_type"]["id"]
+        seat_map = self.event + "/ticket-types/" + kind + "/seats"
+        event_id = self.event.rsplit("/", 1)[-1]
+        self.assertEqual(self.client.get(seat_map + "?limit=0").status_code, 404)
+        self.publish()
+        reader = create_app()
+        readers = Queue()
+
+        @reader.before_request
+        def record_backend():
+            readers.put(db().info.backend_pid)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with connection() as holder:
+                holder.execute("SELECT id FROM events WHERE id=%s FOR UPDATE", (event_id,))
+                reply = executor.submit(reader.test_client().get, seat_map).result(timeout=3)
+                readers.get(timeout=1)
+                self.assertEqual(reply.status_code, 200, reply.json)
+                self.assertEqual(reply.json["items"], [{"label": "B-3", "status": "available"}])
+
+            with patch.dict(os.environ, ORDER_HOLD_SECONDS="2"):
+                held = self.client.post(self.event + "/orders", headers={**self.headers, "Idempotency-Key": "seat"},
+                                        json={"items": [{"ticket_type_id": kind, "seats": ["B-3"]}]})
+            self.assertEqual(held.status_code, 201, held.json)
+            self.assertEqual(self.client.post(self.event + "/ticket-types/" + kind + "/waitlist",
+                                              headers=self.headers).status_code, 201)
+            expires_at = held.json["order"]["expires_at"]
+            with connection() as holder:
+                holder.execute("SELECT id FROM events WHERE id=%s FOR UPDATE", (event_id,))
+                # Keep the sweeper off this event while the hold becomes due.
+                holder.execute("SELECT pg_sleep(GREATEST(0,extract(epoch FROM %s::timestamptz - clock_timestamp())) + .05)",
+                               (expires_at,))
+                for query in ("?limit=0", "?cursor=bad"):
+                    bad = executor.submit(reader.test_client().get, seat_map + query).result(timeout=3)
+                    readers.get(timeout=1)
+                    self.assertEqual((bad.status_code, bad.json["error"]["code"]), (400, "validation_error"))
+                pending = executor.submit(reader.test_client().get, seat_map)
+                self.wait_for_row_lock(holder, readers.get(timeout=2))
+            page = pending.result(timeout=4)
+        self.assertEqual(page.status_code, 200, page.json)
+        self.assertEqual(page.json["items"], [{"label": "B-3", "status": "held"}])
+        orders = self.client.get("/api/me/orders", headers=self.headers).json["items"]
+        self.assertCountEqual([o["status"] for o in orders], ["expired", "pending"])
+
     def test_staging_requires_eight_complete_baskets_of_each_type(self):
         adult = self.ticket_type("Adult", 200)
         youth = self.ticket_type("Youth", 16)

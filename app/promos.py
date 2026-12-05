@@ -145,10 +145,10 @@ def patch(org_id, event_id, promo_id):
     staff_event(conn, org_id, event_id, lock=True)
     promo = conn.execute(SELECT_PROMO + ' WHERE p.id=%s AND p.event_id=%s', (promo_id, event_id)).fetchone()
     maximum = _max_redemptions(data['max_redemptions']) if 'max_redemptions' in data else promo['max_redemptions']
-    if maximum is not None and maximum < promo['redemptions']:
-        fail(409, 'max_redemptions_below_used')
     active = _active(data.get('active', promo['active']))
     end = _end_time(data.get('ends_at', promo['ends_at']), promo['starts_at'])
+    if maximum is not None and maximum < promo['redemptions']:
+        fail(409, 'max_redemptions_below_used')
     row = conn.execute('''UPDATE promo_codes SET max_redemptions=%s,ends_at=%s,active=%s
                           WHERE id=%s RETURNING *''', (maximum, end, active, promo_id)).fetchone()
     return {'promo_code': _view({**row, 'redemptions': promo['redemptions']})}

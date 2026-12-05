@@ -102,6 +102,10 @@ class PromoPricingCases(unittest.TestCase):
         self.assertEqual(len(winners), 2, outcomes)
         self.assertEqual([body['error']['code'] for _, (s, body) in outcomes if s != 201], ['promo_code_exhausted'] * 2)
         self.assertEqual(self.count(), 2)
+        for malformed in ({'active': 1}, {'ends_at': 'tomorrow'}):
+            invalid = self.api.expect(400, 'PATCH', self.codes + '/' + promo['id'],
+                                      {'max_redemptions': 1, **malformed}, self.owner)
+            self.assertEqual(invalid['error']['code'], 'validation_error')
         result = self.api.expect(409, 'PATCH', self.codes + '/' + promo['id'], {'max_redemptions': 1}, self.owner)
         self.assertEqual(result['error']['code'], 'max_redemptions_below_used')
         token, hold = winners[0]
