@@ -50,7 +50,7 @@ PY
 
 ## Architecture
 
-Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process. The API and background worker share the same Python code and Dockerfile. The worker runs hold expiry and webhook delivery independently. The API and worker connect as `gatehouse_app` on the private Compose network. A one-shot migration service uses a private Unix socket shared with the database. It runs with a read-only filesystem and no network interface beyond loopback. It performs role setup, transfers ownership on existing installations, then applies schema migrations as `gatehouse_migrator`. The API and worker receive only the runtime credential.
+Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process. The API and background worker share the same Python code and Dockerfile. The worker runs hold expiry and webhook delivery independently. The API and worker connect as `gatehouse_app` on the private Compose network. A one-shot migration service uses a private Unix socket shared with the database. It runs with a read-only filesystem and no network interface beyond loopback. It connects as `postgres` for role setup and legacy ownership transfer, closes that connection, and applies versioned SQL in a new session as `gatehouse_migrator`. The API and worker receive only the runtime credential.
 
 To upgrade an existing Compose deployment, run `docker compose up -d --build --wait` from its original project directory. Compose reuses its existing data and credential volumes. Grants are applied to the existing tables, including the ledger and migration history.
 
@@ -88,19 +88,21 @@ The performance checks create disposable test records. The full benchmark seeds 
 
 ### Recorded local run
 
-On December 5, 2026, the clean-clone rehearsal passed 23 HTTP tests in 46.37 seconds using the application and checks now at `865016b`. With Docker image layers cached and fresh database volumes, Gatehouse reported ready in 5.26 seconds. The rehearsal verified session and organization persistence across restart, state reset after volume removal, and webhook retry continuity across a worker restart.
+On December 5, 2026, `python3 -m checks.rehearse --upgrade` passed all 24 HTTP tests in 46.64 seconds on commit `b1bb04f`. Fresh-clone startup took 6.00 seconds with cached image layers and new database volumes.
+
+The rehearsal verified the runtime grants on a fresh database and after upgrading a populated 16.13 volume to 16.16. The original session, paid order, ticket and migration timestamps survived. An owner issued a refund after the upgrade and the ledger balanced. Both runtime services connected over TCP as `gatehouse_app`. The test also verified persistence across a restart, state reset after volume removal, and webhook retry continuity across a worker restart.
 
 | Route | p95 with 50 concurrent clients |
 | --- | ---: |
-| Public event list | 27.5 ms |
-| Public event detail | 33.6 ms |
-| Order detail | 30.5 ms |
-| Organization orders | 41.8 ms |
-| Attendees | 48.6 ms |
-| Ledger | 36.4 ms |
-| Order creation, one event | 121.0 ms |
+| Public event list | 22.4 ms |
+| Public event detail | 21.8 ms |
+| Order detail | 33.2 ms |
+| Organization orders | 38.2 ms |
+| Attendees | 35.5 ms |
+| Ledger | 37.2 ms |
+| Order creation, one event | 113.1 ms |
 
-Each route had 200 timed requests on the seeded fixture. A separate burst of 50 orders across 50 events recorded a p95 of 64.1 ms. These measurements came from the local Docker Desktop environment.
+Each route had 200 timed requests on the seeded fixture. A separate burst of 50 orders across 50 events recorded a p95 of 44.5 ms. These measurements came from the local Docker Desktop environment.
 
 ## Configuration and limits
 
