@@ -1,0 +1,51 @@
+x-api: &api
+  build: .
+  environment:
+    PGHOST: db
+    PGDATABASE: gatehouse
+    PGUSER: gatehouse_app
+    DB_PASSWORD_FILE: /run/gatehouse/db-password
+    ORDER_HOLD_SECONDS: ${ORDER_HOLD_SECONDS:-600}
+    WEBHOOK_RETRY_BASE_SECONDS: ${WEBHOOK_RETRY_BASE_SECONDS:-2}
+    WEBHOOK_ALLOWED_HOSTS: ${WEBHOOK_ALLOWED_HOSTS:-}
+  volumes:
+    - credentials:/run/gatehouse:ro
+
+services:
+  db:
+    image: postgres:16-alpine
+    entrypoint: ["/bin/sh", "/opt/gatehouse/start.sh"]
+    environment:
+      POSTGRES_DB: gatehouse
+      POSTGRES_USER: postgres
+    volumes:
+      - database:/var/lib/postgresql/data
+      - credentials:/run/gatehouse
+      - ./db/start.sh:/opt/gatehouse/start.sh:ro
+      - ./db/init-role.sh:/docker-entrypoint-initdb.d/10-role.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "gatehouse"]
+      interval: 1s
+      timeout: 2s
+      retries: 40
+  api:
+    <<: *api
+    ports:
+      - "127.0.0.1:${GATEHOUSE_API_PORT:-8080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=2).read()"]
+      interval: 2s
+      timeout: 3s
+      retries: 25
+  worker:
+    <<: *api
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  database:
+  credentials:

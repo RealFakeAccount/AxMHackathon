@@ -1,0 +1,4 @@
+Flask>=3.1,<4
+gunicorn>=23,<28
+psycopg[binary,pool]>=3.2,<4
+Pillow>=11,<14
