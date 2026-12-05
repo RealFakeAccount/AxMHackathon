@@ -26,6 +26,10 @@ SELECT current_user AS role, inet_client_addr() IS NOT NULL AS tcp,
        pg_has_role(current_user, c.relowner, 'SET') OR pg_has_role(current_user, 'postgres', 'SET') AS can_assume_owner,
        has_schema_privilege('public', 'CREATE') OR has_database_privilege(current_database(), 'CREATE,TEMP') AS can_create,
        has_table_privilege('schema_migrations', 'INSERT, UPDATE, DELETE, TRUNCATE') AS can_change_history,
+       has_column_privilege('sessions', 'created_at', 'UPDATE') AS can_lock_sessions,
+       has_column_privilege('sessions', 'token_hash', 'UPDATE')
+           OR has_column_privilege('sessions', 'user_id', 'UPDATE')
+           OR has_column_privilege('sessions', 'expires_at', 'UPDATE') AS can_update_session_credentials,
        rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls AS elevated
 FROM pg_class c JOIN pg_roles ON rolname=current_user WHERE c.oid='public.ledger'::regclass
 """
@@ -35,7 +39,8 @@ def verify_runtime(command, compose):
     query = ("import json\nfrom app.db import connection\nwith connection() as c:\n"
              f" print(json.dumps(c.execute({RUNTIME_QUERY!r}).fetchone()))")
     expected = dict(role=RUNTIME, tcp=True, owner=OWNER, can_post=True, can_rewrite=False,
-                    can_assume_owner=False, can_create=False, can_change_history=False, elevated=False)
+                    can_assume_owner=False, can_create=False, can_change_history=False,
+                    can_lock_sessions=True, can_update_session_credentials=False, elevated=False)
     mounts = {}
     for service in ("api", "worker", "migrate", "db"):
         cid = command([*compose, "ps", "-aq", service], capture=True).stdout.strip()

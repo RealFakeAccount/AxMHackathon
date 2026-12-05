@@ -93,7 +93,8 @@ def rehearse(repo, checkout, *, upgrade=False):
         env["GATEHOUSE_URL"] = client.base
         env["GATEHOUSE_RECEIVER_URL"] = endpoint("receiver", 8090, overlay)
         env["GATEHOUSE_RECEIVER_PORT"] = env["GATEHOUSE_RECEIVER_URL"].rsplit(":", 1)[-1]
-        for name in ("webhook_authorization.py", "checkout_transactions.py", "privileged_writes.py"):
+        for name in ("webhook_authorization.py", "checkout_transactions.py", "privileged_writes.py",
+                     "cancellation_delivery.py", "team_name_compat.py"):
             component = checkout / "checks" / name
             command([*overlay, "exec", "-T", "api", "python", "-"], stdin_text=component.read_text())
         command([sys.executable, "-m", "unittest", "discover", "-v", "-s", "checks", "-t", "."], timeout=200)

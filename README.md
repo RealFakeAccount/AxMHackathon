@@ -71,7 +71,15 @@ Compose starts four services. PostgreSQL stores the event catalog, holds, ticket
 | Delivery and background work | [Webhook code](app/webhooks.py) queues, signs and records deliveries. The [worker](app/worker.py) runs the delivery and expiry loops. |
 | Database | The [migration runner](app/migrate.py) applies numbered [SQL migrations](db/). The API and worker use a separate runtime database role. |
 
-To upgrade an existing Compose deployment, run `docker compose up -d --build --wait` from its original project directory. Compose reuses its existing data and credential volumes.
+To upgrade from a pre-Teams release, run these commands from the original Compose project directory. The build happens while the old services are still serving. Stopping the old API and worker before migration prevents either from applying organization-wide permissions to team-scoped data.
+
+```sh
+docker compose build
+docker compose stop api worker
+docker compose up -d --wait
+```
+
+Compose reuses the existing data and credential volumes. Once Teams is in use, deploy and roll back the API and worker as a pair using releases that understand team permissions.
 
 ## Verification
 

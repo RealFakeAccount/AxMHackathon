@@ -4,16 +4,17 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from queue import Queue
 from unittest.mock import patch
 
 from flask import after_this_request
 from PIL import Image
 from psycopg.errors import LockNotAvailable
 
-from app import attendees, catalog, commerce, create_app, webhooks
+from app import attendees, catalog, commerce, create_app, teams, webhooks
 from app.common import lock_org, member
 from app.team_access import access
-from app.db import connection
+from app.db import connection, db
 
 
 EVENT = {"title": "Concert", "description": "", "timezone": "UTC",
@@ -98,6 +99,22 @@ class PrivilegedWrites(unittest.TestCase):
         events = self.call("GET", self.events, 200)["items"]
         return [self.call("GET", self.events + "/" + e["id"], 200) for e in events]
 
+    def tracked_client(self):
+        app = create_app()
+        app.testing = True
+        pids = Queue()
+        app.before_request(lambda: pids.put(db().info.backend_pid))
+        return app.test_client(), pids
+
+    def wait_for_blocked_request(self, blocker, pid):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if blocker.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s)) AS waiting",
+                               (pid,)).fetchone()["waiting"]:
+                return
+            time.sleep(0.01)
+        self.fail("Expected the pending request to wait for the current transaction")
+
     def test_waiting_write_guard_sees_committed_demotion(self):
         self.add("owner")
         membership = (self.org_id, self.user["id"])
@@ -108,16 +125,55 @@ class PrivilegedWrites(unittest.TestCase):
                 self.assertEqual(member(reader, *membership), "owner")
                 reader_pid = reader.info.backend_pid
                 scope = pool.submit(access, reader, *membership, write=True)
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    row = changer.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s)) AS blocking",
-                                          (reader_pid,)).fetchone()
-                    if row["blocking"]:
-                        break
-                    time.sleep(0.01)
-                else:
-                    self.fail("The role change did not block the write guard")
+                self.wait_for_blocked_request(changer, reader_pid)
             self.assertEqual(scope.result(timeout=5).role, "staff")
+
+    def test_pending_permission_edits_recheck_session_after_logout(self):
+        self.add("owner")
+        team = self.call("POST", self.org + "/teams", 201, {"name": "Music"})["team"]["id"]
+        team_members = f"{self.org}/teams/{team}/members"
+        client, pids = self.tracked_client()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for method, path, data, headers in (
+                ("POST", team_members, {"user_id": self.user["id"], "role": "lead"}, self.actor),
+                ("PATCH", self.member, {"role": "staff"}, self.admin),
+            ):
+                with self.subTest(path=path):
+                    with connection() as blocker:
+                        lock_org(blocker, self.org_id)
+                        pending = pool.submit(client.open, path, method=method, json=data, headers=headers)
+                        self.wait_for_blocked_request(blocker, pids.get(timeout=5))
+                        self.call("POST", "/api/auth/logout", 204, headers=headers)
+                    reply = pending.result(timeout=5)
+                    self.assertEqual(reply.status_code, 401)
+                    self.assertEqual(reply.json["error"]["code"], "unauthenticated")
+        with connection() as observer:
+            self.assertIsNone(observer.execute("SELECT 1 FROM team_memberships WHERE team_id=%s", (team,)).fetchone())
+            self.assertEqual(member(observer, self.org_id, self.user["id"]), "owner")
+
+    def test_logout_waits_for_authorized_team_grant(self):
+        self.add("staff")
+        team = self.call("POST", self.org + "/teams", 201, {"name": "Music"})["team"]["id"]
+        path = f"{self.org}/teams/{team}/members"
+        client, pids = self.tracked_client()
+        read = teams.body
+        logout = None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def grant_body(*args):
+                @after_this_request
+                def start_logout(reply):
+                    nonlocal logout
+                    logout = pool.submit(client.post, "/api/auth/logout", headers=self.admin)
+                    self.wait_for_blocked_request(db(), pids.get(timeout=5))
+                    return reply
+                return read(*args)
+
+            with patch.object(teams, "body", side_effect=grant_body):
+                self.call("POST", path, 201, {"user_id": self.user["id"], "role": "lead"})
+            self.assertEqual(logout.result(timeout=5).status_code, 204)
+        self.call("GET", "/api/me", 401)
+        roster = self.call("GET", path, 200, headers=self.actor)["items"]
+        self.assertEqual(roster, [{"user": self.user, "role": "lead"}])
 
     def test_catalog_writes_follow_current_membership(self):
         for method, path, body, success in (

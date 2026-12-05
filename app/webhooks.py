@@ -176,24 +176,48 @@ def _public_payload(value):
     return value
 
 
-def emit(conn, org_id, catalog_event_id, event_type, data):
+def _notification(event_type, data):
     event_id = uid()
     now = datetime.now(timezone.utc)
     envelope = {"id": event_id, "type": event_type, "created_at": utc(now), "data": _public_payload(data)}
-    payload = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    # Snapshot the recipients in the triggering transaction. A later team change
-    # affects future events; retries use the jobs and payload already saved.
-    conn.execute(
-        """INSERT INTO webhook_jobs (webhook_id, event_id, payload)
-           SELECT h.id,%s,%s FROM webhooks h WHERE h.org_id=%s AND %s=ANY(h.events)
-           AND (h.lead_user_id IS NULL OR EXISTS (
-               SELECT 1 FROM events e
-               JOIN team_ancestry a ON a.org_id=e.org_id AND a.descendant_id=e.team_id
-               JOIN team_memberships m ON m.org_id=a.org_id AND m.team_id=a.ancestor_id
-               WHERE e.id=%s AND e.org_id=h.org_id AND m.user_id=h.lead_user_id AND m.role='lead'
-           )) ORDER BY h.id FOR KEY SHARE OF h""",
-        (event_id, payload, org_id, event_type, catalog_event_id),
-    )
+    return event_id, json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+# The brief requires one logical delivery per eligible subscription and specifies
+# no subscription quota. The Teams addendum evaluates lead scope when the event fires.
+_ELIGIBLE_HOOKS = """
+    FROM webhooks h WHERE h.org_id=%s AND h.events && %s::text[]
+    AND (h.lead_user_id IS NULL OR EXISTS (
+        SELECT 1 FROM events e
+        JOIN team_ancestry a ON a.org_id=e.org_id AND a.descendant_id=e.team_id
+        JOIN team_memberships m ON m.org_id=a.org_id AND m.team_id=a.ancestor_id
+        WHERE e.id=%s AND e.org_id=h.org_id AND m.user_id=h.lead_user_id AND m.role='lead'
+    )) ORDER BY h.id FOR KEY SHARE OF h"""
+
+
+def emit(conn, org_id, catalog_event_id, event_type, data):
+    conn.execute("INSERT INTO webhook_jobs (webhook_id, event_id, payload) SELECT h.id,%s,%s " + _ELIGIBLE_HOOKS,
+                 (*_notification(event_type, data), org_id, [event_type], catalog_event_id))
+
+
+def cancellation_recipients(conn, org_id, catalog_event_id):
+    # Refunds and cancellation come from one action. Lock its recipients once so
+    # concurrent changes to subscriptions cannot split the batch.
+    recipients = {"order.refunded": [], "event.cancelled": []}
+    hooks = conn.execute("SELECT h.id, h.events " + _ELIGIBLE_HOOKS,
+                         (org_id, list(recipients), catalog_event_id))
+    for hook in hooks:
+        for event_type in recipients:
+            if event_type in hook["events"]:
+                recipients[event_type].append(hook["id"])
+    return recipients
+
+
+def enqueue_notifications(conn, hook_ids, event_type, messages):
+    with conn.cursor() as cursor:
+        cursor.executemany("""INSERT INTO webhook_jobs (webhook_id, event_id, payload)
+                              SELECT id,%s,%s FROM unnest(%s::text[]) AS hooks(id)""",
+                           ((*_notification(event_type, data), hook_ids) for data in messages))
 
 
 def _shutdown(sock):

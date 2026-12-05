@@ -40,6 +40,16 @@ class Teams(unittest.TestCase):
         result = self.call(201, "POST", self.members(team_id), values, caller)
         self.assertEqual(result, dict(values, team_id=team_id))
 
+    def test_team_name_limit_applies_to_creation_and_renaming(self):
+        name = "🎟" * 512
+        team_id = self.team(name)
+        path = f"{self.teams}/{team_id}"
+        self.error(400, "validation_error", "POST", self.teams, {"name": name + "🎟"})
+        self.error(400, "validation_error", "PATCH", path, {"name": name + "x"})
+        self.assertEqual([team["name"] for team in self.call(200, "GET", self.teams)["items"]], [name])
+        updated = self.call(200, "PATCH", path, {"name": "a" * 512})
+        self.assertEqual(updated["team"]["name"], "a" * 512)
+
     def test_hierarchy_depth_cycle_moves_and_deletion(self):
         root = self.team("Root")
         path = [root]

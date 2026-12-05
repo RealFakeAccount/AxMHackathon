@@ -154,7 +154,7 @@ def add_member(org_id):
         fail(404)
     new_role = validate_role(data["role"])
     lock_org(conn, org_id)
-    owner(member(conn, org_id, user["id"]))
+    owner(member(conn, org_id, auth(conn, lock_session=True)["id"]))
     added = conn.execute("""INSERT INTO memberships(org_id,user_id,role) VALUES (%s,%s,%s)
                             ON CONFLICT DO NOTHING RETURNING role""",
                          (org_id, target["id"], new_role)).fetchone()
@@ -177,18 +177,19 @@ def change_member(org_id, user_id):
         no_body()
         new_role = None
     lock_org(conn, org_id)
+    caller = auth(conn, lock_session=True)
     target = conn.execute("""SELECT u.id,u.email,u.name,m.role FROM memberships m
                              JOIN users u ON u.id=m.user_id WHERE m.org_id=%s AND u.id=%s""",
                           (org_id, user_id)).fetchone()
     if not target:
         fail(404)
+    owner(member(conn, org_id, caller["id"]))
     if target["role"] == "owner" and new_role != "owner":
         other = conn.execute("""SELECT 1 FROM memberships WHERE org_id=%s
                                 AND role='owner' AND user_id<>%s LIMIT 1""",
                              (org_id, user_id)).fetchone()
         if not other:
             fail(409, "last_owner")
-    owner(member(conn, org_id, caller["id"]))
     if new_role is None:
         conn.execute("DELETE FROM memberships WHERE org_id=%s AND user_id=%s", (org_id, user_id))
         return "", 204

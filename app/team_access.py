@@ -41,6 +41,8 @@ def access(conn, org_id, user_id, *, write=False):
     """, {"org": org_id, "user": user_id}).fetchone()
     if not row:
         fail(404)
+    # Teams addendum, permission rules 1, 3 and 4: staff join the org first
+    # and can see every event until an owner assigns their first team.
     return TeamAccess(row["role"], frozenset(row["covered"]) or None, frozenset(row["led"]))
 
 

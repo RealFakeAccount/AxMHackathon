@@ -4,7 +4,7 @@ from collections import Counter
 
 from .common import utc
 from .db import connection
-from .webhooks import emit
+from .webhooks import cancellation_recipients, emit, enqueue_notifications
 
 
 ORDER_SELECT = """
@@ -155,6 +155,13 @@ def refund_tickets(conn, event, order, tickets):
     return result
 
 
+def _refund_messages(conn, refunds):
+    # Fetch rows before executemany starts consuming messages on this connection.
+    order_ids = [refund['order_id'] for refund in refunds]
+    orders = {row['id']: row for row in conn.execute(ORDER_SELECT + ' WHERE o.id=ANY(%s)', (order_ids,))}
+    return ({'order': order_json(orders[refund['order_id']]), 'refund': refund} for refund in refunds)
+
+
 def cancel_event(conn, event):
     from .catalog import event_view
 
@@ -163,6 +170,8 @@ def cancel_event(conn, event):
     conn.execute('DELETE FROM waitlist WHERE event_id=%s', (event['id'],))
     conn.execute("""UPDATE orders SET status=CASE WHEN expires_at <= statement_timestamp()
                         THEN 'expired' ELSE 'cancelled' END WHERE event_id=%s AND status='pending'""", (event['id'],))
+    recipients = cancellation_recipients(conn, event['org_id'], event['id'])
+    refund_hooks = recipients['order.refunded']
     refunds = conn.execute("""
         WITH voided AS (
             UPDATE tickets SET status='void' WHERE event_id=%s AND status <> 'void'
@@ -178,16 +187,11 @@ def cancel_event(conn, event):
         ), posted AS (
             INSERT INTO ledger(org_id,order_id,type,amount_cents)
             SELECT %s,order_id,'refund',amount_cents FROM refunded
-        ) SELECT * FROM refunded ORDER BY created_at,id
-    """, (event['id'], event['org_id'])).fetchall()
-    if refunds and conn.execute("SELECT 1 FROM webhooks WHERE org_id=%s AND 'order.refunded'=ANY(events) LIMIT 1",
-                                (event['org_id'],)).fetchone():
-        order_ids = [refund['order_id'] for refund in refunds]
-        orders = {r['id']: r for r in conn.execute(ORDER_SELECT + ' WHERE o.id=ANY(%s)', (order_ids,))}
-        for refund in refunds:
-            refund['created_at'] = utc(refund['created_at'])
-            emit(conn, event['org_id'], event['id'], 'order.refunded', {'order': order_json(orders[refund['order_id']]),
-                                                         'refund': refund})
+        ) SELECT * FROM refunded WHERE %s ORDER BY created_at,id
+    """, (event['id'], event['org_id'], bool(refund_hooks))).fetchall()
+    if refunds:
+        enqueue_notifications(conn, refund_hooks, 'order.refunded', _refund_messages(conn, refunds))
     conn.execute('UPDATE ticket_types SET allocated=0 WHERE event_id=%s', (event['id'],))
-    emit(conn, event['org_id'], event['id'], 'event.cancelled', {'event': event_view(event)})
+    if recipients['event.cancelled']:
+        enqueue_notifications(conn, recipients['event.cancelled'], 'event.cancelled', [{'event': event_view(event)}])
     return event

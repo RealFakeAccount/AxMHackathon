@@ -118,13 +118,15 @@ def token_digest():
     return hashlib.sha256(token.encode("ascii")).hexdigest()
 
 
-def auth(conn):
-    user = conn.execute(
-        """SELECT u.id, u.email, u.name FROM users u
-           JOIN sessions s ON s.user_id = u.id
-           WHERE s.token_hash = %s AND s.expires_at > clock_timestamp()""",
-        (token_digest(),),
-    ).fetchone()
+def auth(conn, *, lock_session=False):
+    query = """SELECT u.id, u.email, u.name FROM users u
+               JOIN sessions s ON s.user_id = u.id
+               WHERE s.token_hash = %s AND s.expires_at > clock_timestamp()"""
+    if lock_session:
+        # Logout deletes this row. A valid permission write keeps its session
+        # through commit, and an earlier logout makes this lookup return no row.
+        query += " FOR KEY SHARE OF s"
+    user = conn.execute(query, (token_digest(),)).fetchone()
     if not user:
         fail(401)
     return user

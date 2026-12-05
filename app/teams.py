@@ -1,13 +1,17 @@
 """Organization team hierarchy and delegated membership management."""
-from flask import Blueprint, request
+import json
+from itertools import chain
+
+from flask import Blueprint, Response, request
 
 from .common import (RESOURCE_ID, auth, body, fail, lock_org, member, no_body,
-                     owner, page)
-from .db import db
+                     owner, page, text_value)
+from .db import connection, db
 from .identity import public_user
 
 
 bp = Blueprint("teams", __name__)
+MAX_TEAM_NAME = 512
 
 
 def caller(conn, org_id, *, write=False):
@@ -17,6 +21,7 @@ def caller(conn, org_id, *, write=False):
         # Finish reading the request before taking the hierarchy/membership lock.
         request.get_data()
         lock_org(conn, org_id)
+        user_id = auth(conn, lock_session=True)["id"]
         role = member(conn, org_id, user_id)
     return user_id, role
 
@@ -74,20 +79,49 @@ def valid_parent(conn, org_id, team_id, parent_id):
 
 def team_fields(required=()):
     data = body({"name", "parent_team_id"}, required)
-    if not data or ("name" in data and (not isinstance(data["name"], str) or not data["name"].strip())):
+    if not data:
         fail(400)
+    if "name" in data:
+        # The addendum leaves name length open. Use the same limit as organizations.
+        text_value(data["name"], MAX_TEAM_NAME)
     if data.get("parent_team_id") is not None and not isinstance(data["parent_team_id"], str):
         fail(400)
     return data
 
 
+def _team_page(org_id):
+    with connection() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        caller(conn, org_id)
+        # Four UTF-8 bytes per character covers every new name. Older names can
+        # be much larger, so fetch those individually from the same snapshot.
+        result = page(conn, """SELECT id, parent_team_id, created_at,
+                               CASE WHEN octet_length(name)<=%s THEN name END AS name
+                               FROM teams WHERE org_id=%s""", (4 * MAX_TEAM_NAME, org_id),
+                      serialize=lambda r: {k: r[k] for k in ("id", "name", "parent_team_id")})
+        if any(item["name"] is None for item in result["items"]):
+            yield '{"items":['
+            for index, item in enumerate(result["items"]):
+                if item["name"] is None:
+                    row = conn.execute("SELECT name FROM teams WHERE org_id=%s AND id=%s",
+                                       (org_id, item["id"])).fetchone()
+                    item = {**item, "name": row["name"]}
+                if index:
+                    yield ","
+                yield json.dumps(item, ensure_ascii=False)
+            yield '],"next_cursor":' + json.dumps(result["next_cursor"]) + '}'
+            return
+    yield json.dumps(result, ensure_ascii=False)
+
+
 @bp.get("/orgs/<org_id>/teams")
 def list_teams(org_id):
-    conn = db()
-    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    caller(conn, org_id)
-    return page(conn, "SELECT id, name, parent_team_id, created_at FROM teams WHERE org_id=%s",
-                (org_id,), serialize=lambda r: {k: r[k] for k in ("id", "name", "parent_team_id")})
+    chunks = _team_page(org_id)
+    # Resolve authorization and cursor errors before sending the first byte.
+    first = next(chunks)
+    response = Response(chain((first,), chunks), mimetype="application/json")
+    response.call_on_close(chunks.close)
+    return response
 
 
 @bp.post("/orgs/<org_id>/teams")

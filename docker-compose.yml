@@ -1,3 +1,5 @@
+# Upgrade the API and worker together. Pre-Teams images read current tables
+# using org-wide permissions, including when choosing webhook recipients.
 x-api: &api
   build: .
   environment:
