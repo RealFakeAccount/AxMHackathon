@@ -8,6 +8,5 @@ if [ ! -s "$file" ]; then
     chmod 0400 "$file.tmp"
     mv "$file.tmp" "$file"
 fi
-export GATEHOUSE_BOOTSTRAP_PASSWORD="$(cat "$file")"
 export POSTGRES_PASSWORD="$(head -c 48 /dev/urandom | base64)"
-exec docker-entrypoint.sh postgres
+exec docker-entrypoint.sh postgres -c hba_file=/opt/gatehouse/pg_hba.conf

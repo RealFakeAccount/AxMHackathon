@@ -1,4 +1,5 @@
 """Judge a committed checkout with fresh, private Compose volumes and ephemeral ports."""
+import argparse
 import os
 import secrets
 import subprocess
@@ -9,11 +10,13 @@ from pathlib import Path
 
 if __package__:
     from .client import Client
+    from .database_roles import create_legacy_sale, verify_runtime, verify_upgraded_sale
 else:
     from client import Client
+    from database_roles import create_legacy_sale, verify_runtime, verify_upgraded_sale
 
 
-def rehearse(repo, checkout):
+def rehearse(repo, checkout, *, upgrade=False):
     project = "gatehousecheck" + secrets.token_hex(6)
     env = dict(os.environ, COMPOSE_PROJECT_NAME=project, GATEHOUSE_API_PORT="0", GATEHOUSE_RECEIVER_PORT="0")
     for key in ("COMPOSE_FILE", "ORDER_HOLD_SECONDS", "WEBHOOK_ALLOWED_HOSTS", "WEBHOOK_RETRY_BASE_SECONDS",
@@ -54,6 +57,7 @@ def rehearse(repo, checkout):
         print(f"Fresh clone startup {elapsed:.2f} s", flush=True)
         if elapsed >= 60:
             raise AssertionError("Startup exceeded 60 s")
+        verify_runtime(command, base)
         password = secrets.token_urlsafe(32)
         user = client.user("Persistence fixture", password=password)
         org = client.org(user["token"])
@@ -64,10 +68,14 @@ def rehearse(repo, checkout):
         logs = command([*base, "logs", "--no-color"], capture=True).stdout
         assert user["token"] not in logs and password not in logs, "A synthetic credential appeared in logs"
         command([*base, "down", "-v"])
+        fixture = create_legacy_sale(checkout, project, command) if upgrade else None
         env.update(ORDER_HOLD_SECONDS="8", GATEHOUSE_TEST_RECEIVER="1", GATEHOUSE_SHORT_HOLD_TEST="1",
                    GATEHOUSE_RESTART_TEST_PROJECT=project)
-        command([*overlay, "up", "-d", "--wait"])
+        command([*overlay, "up", "-d", "--build", "--wait"])
         client = ready()
+        verify_runtime(command, overlay)
+        if fixture is not None:
+            verify_upgraded_sale(client, fixture, command, overlay)
         assert client.call("GET", "/api/me", token=user["token"])[0] == 401
         print("Restart preserved the organization and session. Volume reset invalidated the session.", flush=True)
         env["GATEHOUSE_URL"] = client.base
@@ -82,5 +90,9 @@ def rehearse(repo, checkout):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--upgrade", action="store_true",
+                        help="also upgrade a disposable volume from the original 16.13 release (requires its Git history)")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gatehouse-judge-") as temp:
-        rehearse(Path(__file__).resolve().parents[1], Path(temp) / "repo")
+        rehearse(Path(__file__).resolve().parents[1], Path(temp) / "repo", upgrade=args.upgrade)

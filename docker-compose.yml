@@ -13,7 +13,7 @@ x-api: &api
 
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     entrypoint: ["/bin/sh", "/opt/gatehouse/start.sh"]
     environment:
       POSTGRES_DB: gatehouse
@@ -22,19 +22,33 @@ services:
       - database:/var/lib/postgresql/data
       - credentials:/run/gatehouse
       - ./db/start.sh:/opt/gatehouse/start.sh:ro
-      - ./db/init-role.sh:/docker-entrypoint-initdb.d/10-role.sh:ro
+      - migration_socket:/var/run/postgresql
+      - ./db/pg_hba.conf:/opt/gatehouse/pg_hba.conf:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "gatehouse"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "gatehouse_app", "-d", "gatehouse"]
       interval: 1s
       timeout: 2s
       retries: 40
+  migrate:
+    build: .
+    command: ["python", "-m", "app.migrate"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - migration_socket:/var/run/postgresql:ro
+      - credentials:/run/gatehouse:ro
   api:
     <<: *api
     ports:
       - "127.0.0.1:${GATEHOUSE_API_PORT:-8080}:8080"
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=2).read()"]
       interval: 2s
@@ -49,3 +63,4 @@ services:
 volumes:
   database:
   credentials:
+  migration_socket:

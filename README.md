@@ -17,7 +17,7 @@ curl -fsS http://localhost:8080/api/health
 # {"status":"ok"}
 ```
 
-Compose builds the Python services, initializes PostgreSQL, generates a database credential and runs the schema migrations. Named volumes retain data and credentials across restarts. On a disposable instance, `docker compose down -v` removes both volumes and the next startup creates an empty database.
+Compose builds the Python services, initializes PostgreSQL 16.16 and starts the API after the migration service exits successfully. A multi-architecture image digest pins the tested database build. Named volumes retain data and the generated application credential across restarts. On a disposable instance, `docker compose down -v` removes project volumes and the next startup creates an empty database.
 
 ## A complete sale
 
@@ -50,7 +50,9 @@ PY
 
 ## Architecture
 
-Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process. The API and background worker share the same Python code and Dockerfile. The worker runs hold expiry and webhook delivery independently. The application database role can create and use the application schema. PostgreSQL is reachable on the private Compose network.
+Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process. The API and background worker share the same Python code and Dockerfile. The worker runs hold expiry and webhook delivery independently. The API and worker connect as `gatehouse_app` on the private Compose network. A one-shot migration service uses a private Unix socket shared with the database. It runs with a read-only filesystem and no network interface beyond loopback. It performs role setup, transfers ownership on existing installations, then applies schema migrations as `gatehouse_migrator`. The API and worker receive only the runtime credential.
+
+To upgrade an existing Compose deployment, run `docker compose up -d --build --wait` from its original project directory. Compose reuses its existing data and credential volumes. Grants are applied to the existing tables, including the ledger and migration history.
 
 | Module | Responsibility |
 | --- | --- |
@@ -61,7 +63,7 @@ Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process.
 | `app/webhooks.py`, `app/worker.py` | Transactional delivery records, network policy, signing, attempts and retry scheduling |
 | `db/`, `app/migrate.py` | Schema, constraints, indexes, database bootstrap and versioned migrations |
 
-Every operation that changes an event’s inventory takes a lock on its event row. Availability, orders, ticket issuance, money and pending webhook deliveries change within the same transaction. An allocation constraint prevents reserved and issued tickets from exceeding capacity. A unique payment index guards against duplicate charges. PostgreSQL rejects updates, deletes and truncation of ledger entries. Refunds and expiry promote the FIFO waitlist before released inventory becomes publicly available.
+Every operation that changes an event’s inventory takes a lock on its event row. Availability, orders, ticket issuance, money and pending webhook deliveries change within the same transaction. An allocation constraint prevents reserved and issued tickets from exceeding capacity. A unique payment index guards against duplicate charges. On the ledger, the runtime role has only `SELECT` and `INSERT`. The migration role owns the table and its append-only trigger. Refunds and expiry promote the FIFO waitlist before released inventory becomes publicly available.
 
 ## Verification
 
@@ -71,7 +73,9 @@ Run the committed-checkout rehearsal from the repository root:
 python3 -m checks.rehearse
 ```
 
-It clones the current commit locally, assigns a private Compose project and ephemeral host ports, checks startup, restart and volume reset, runs the HTTP suite with short holds and a synthetic webhook receiver, then benchmarks the seven scored routes. Cleanup removes the rehearsal’s project and volumes.
+It clones the current commit locally, assigns a private Compose project and ephemeral host ports, checks startup, restart and volume reset, runs the HTTP suite with short holds and a synthetic webhook receiver, verifies effective privileges for both runtime services, then benchmarks the seven scored routes. Cleanup removes the rehearsal’s project and volumes.
+
+To also rehearse an in-place upgrade, run `python3 -m checks.rehearse --upgrade` from a clone with the original release in its Git history. It creates a paid ticket on a disposable 16.13 instance, upgrades that volume to 16.16, verifies the session, ticket and migration history, and issues a refund using the restricted runtime role.
 
 For a quick check against the running development service:
 
