@@ -14,8 +14,14 @@ from checks.checkout_memory import NAMES
 from checks.performance import CLIENTS
 
 
+def batch_stats(replies):
+    times = sorted(ms for ms, _, _ in replies)
+    return {"requests": len(replies), "p95_ms": times[math.ceil(.95 * len(times)) - 1],
+            "response_bytes": sum(len(raw) for _, _, raw in replies)}
+
+
 class BookingCase:
-    def __init__(self, client, buyers, units, paid, shared):
+    def __init__(self, client, buyers, units, paid, shared, *, stock_baskets=None):
         assert len(buyers) == len({b["user"]["id"] for b in buyers}) == CLIENTS
         self.client, self.buyers, self.paid = client, buyers, paid
         self.owner = client.user("Venue organizer")["token"]
@@ -28,6 +34,7 @@ class BookingCase:
         self.results = {}
         self.checked_id = None
         buyers_per_event = CLIENTS if shared else 1
+        stock = buyers_per_event if stock_baskets is None else stock_baskets
         for _ in range(CLIENTS // buyers_per_event):
             event = client.event(self.org_id, self.owner)["id"]
             items = []
@@ -36,7 +43,7 @@ class BookingCase:
                 # setting as the serial benchmark, set when the type is created.
                 options = {"max_per_order": 25} if n == 25 else {}
                 ticket = client.ticket_type(self.org_id, event, self.owner, name=name,
-                                            quantity=n * buyers_per_event, price_cents=price, **options)
+                                            quantity=n * stock, price_cents=price, **options)
                 assert n <= ticket["max_per_order"]
                 items.append({"ticket_type_id": ticket["id"], "quantity": n})
             client.publish(self.org_id, event, self.owner)
@@ -57,7 +64,7 @@ class BookingCase:
         yield "replay", partial(self.batch, "replay")
         yield "detail", partial(self.batch, "detail")
 
-    def batch(self, phase):
+    def request_batch(self, phase):
         url = urlsplit(self.client.base)
         start = Barrier(CLIENTS, timeout=20)
 
@@ -65,11 +72,11 @@ class BookingCase:
             headers = {"Authorization": "Bearer " + self.buyers[i]["token"], "Content-Type": "application/json"}
             if phase in ("create", "replay"):
                 method, path = "POST", f"/api/events/{self.events[i]}/orders"
-                data, expected = {"items": self.items[i]}, 201
+                data = {"items": self.items[i]}
                 headers["Idempotency-Key"] = self.keys[i]
             else:
                 path = "/api/orders/" + self.results["create"][i]["order"]["id"]
-                method, data, expected = "GET", None, 200
+                method, data = "GET", None
                 if phase == "pay":
                     method, path, data = "POST", path + "/pay", {"card_number": "4242424242424242"}
             payload = json.dumps(data).encode() if data is not None else None
@@ -82,9 +89,7 @@ class BookingCase:
                 response = conn.getresponse()
                 raw = response.read()
                 ms = 1000 * (time.perf_counter() - began)
-                if response.status != expected:
-                    raise AssertionError(f"{phase} returned HTTP {response.status} for buyer {i}")
-                return ms, raw
+                return ms, response.status, raw
             except Exception:
                 start.abort()
                 raise
@@ -92,11 +97,16 @@ class BookingCase:
                 conn.close()
 
         with ThreadPoolExecutor(max_workers=CLIENTS) as pool:
-            replies = list(pool.map(request, range(CLIENTS)))
-        times = sorted(ms for ms, _ in replies)
-        self.results[phase] = [json.loads(raw) for _, raw in replies]
-        return {"requests": len(replies), "p95_ms": times[math.ceil(.95 * len(times)) - 1],
-                "response_bytes": sum(len(raw) for _, raw in replies)}
+            return list(pool.map(request, range(CLIENTS)))
+
+    def batch(self, phase):
+        replies = self.request_batch(phase)
+        expected = 201 if phase in ("create", "replay") else 200
+        for i, (_, status, _) in enumerate(replies):
+            if status != expected:
+                raise AssertionError(f"{phase} returned HTTP {status} for buyer {i}")
+        self.results[phase] = [json.loads(raw) for _, _, raw in replies]
+        return batch_stats(replies)
 
     def verify(self):
         created = self.results["create"]

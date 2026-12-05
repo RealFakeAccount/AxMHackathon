@@ -50,6 +50,8 @@ The baseline showed why fulfillment latency and duplicate replay storage warrant
 
 Run `python3 -m checks.checkout_concurrency` from the repository root with Docker Compose. Each JSON line is one verified case. The disposable stack used the same ten API filesystem layers as the running deployment and the normal four workers with twelve threads each.
 
+Run `python3 -m checks.checkout_concurrency --near-sellout` for two 50-buyer bursts at one event with stock for five complete baskets. Each basket requests 25 free tickets of each of four types. The check verifies the five receipts, the 45 sold-out responses, exact replay after check-in, and final inventory. It measures p95 latency and the database write-ahead log bytes generated during checkout.
+
 Each case starts fresh API processes, warms authentication with the 50 buyers and then releases 50 connected clients together per phase. Free orders issue tickets at creation. Paid orders have separate reservation and payment batches. Both cases replay the original receipt and fetch current order detail after a check-in. The second pass reverses the case order.
 
 A separate Linux container samples the API cgroup about every 5 ms. The figures include the master, all API workers, cache charged to the container and any API health probes. They exclude PostgreSQL and the HTTP clients. A brief peak can fall between samples. The kernel's lifetime peak stayed at its pre-batch value in all 56 windows. PostgreSQL replay size comes from `pg_column_size` on the stored response. [Raw measurements](checkout-50-buyers.jsonl) · [Benchmark](../../checks/checkout_concurrency.py)

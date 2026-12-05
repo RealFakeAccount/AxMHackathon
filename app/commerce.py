@@ -4,6 +4,7 @@ import json
 import re
 
 from flask import Blueprint, request
+from psycopg import Rollback
 from psycopg.types.json import Jsonb
 
 from . import inventory
@@ -12,11 +13,13 @@ from .db import db
 from .team_access import access, access_for_write, scoped_event
 
 bp = Blueprint('commerce', __name__)
+MIN_BASKETS_FOR_PARALLEL_CHECKOUT = 8
 
 
-def public_event(conn, event_id, *, lock=False):
+def public_event(conn, event_id, *, lock=None):
     query = "SELECT id, org_id, status, starts_at FROM events WHERE id=%s AND status='published'"
-    event = conn.execute(query + (' FOR UPDATE' if lock else ''), (event_id,)).fetchone()
+    clause = {None: '', 'shared': ' FOR SHARE', 'exclusive': ' FOR UPDATE'}[lock]
+    event = conn.execute(query + clause, (event_id,)).fetchone()
     if not event:
         fail(404, 'not_found')
     return event
@@ -75,6 +78,10 @@ def finish_order_receipt(conn, order):
     # Buffer the SQL result while rollback is possible. Conversion and serialization
     # use the client-side result after the event and idempotency locks are released.
     rows = inventory.issued_ticket_rows(conn, order['id']) if order['status'] == 'paid' else ()
+    return commit_order_receipt(conn, order, rows)
+
+
+def commit_order_receipt(conn, order, rows):
     conn.commit()
     return {'order': order, 'tickets': [inventory.ticket_json(row) for row in rows]}
 
@@ -110,6 +117,58 @@ def now(conn):
     return conn.execute('SELECT clock_timestamp() AS instant').fetchone()['instant']
 
 
+def order_types(conn, event_id, units):
+    return conn.execute('''SELECT *, statement_timestamp() AS sale_time FROM ticket_types
+                           WHERE event_id=%s AND id=ANY(%s) ORDER BY id''', (event_id, list(units))).fetchall()
+
+
+def plentiful_free_stock(types, units):
+    return len(types) == len(units) and all(
+        t['price_cents'] == 0 and t['quantity'] - t['allocated'] >= MIN_BASKETS_FOR_PARALLEL_CHECKOUT * units[t['id']]
+        for t in types
+    )
+
+
+def checkout_inventory(conn, event_id, units, *, allow_staging):
+    if allow_staging and plentiful_free_stock(order_types(conn, event_id, units), units):
+        with conn.transaction() as attempt:
+            event = public_event(conn, event_id, lock='shared')
+            # A catalog edit or a new hold may have committed while this checkout waited.
+            types = order_types(conn, event_id, units)
+            if plentiful_free_stock(types, units) and not conn.execute("""
+                SELECT 1 FROM orders WHERE event_id=%s AND status='pending' LIMIT 1
+            """, (event_id,)).fetchone():
+                return event, types, True
+            # Roll back this savepoint to release the shared lock before taking an exclusive one.
+            raise Rollback(attempt)
+    event = public_event(conn, event_id, lock='exclusive')
+    inventory.expire_event(conn, event)
+    return event, order_types(conn, event_id, units), False
+
+
+def require_sale_open(event, types, instant):
+    if instant >= event['starts_at'] or any(
+        (t['sales_start'] and instant < t['sales_start']) or (t['sales_end'] and instant >= t['sales_end'])
+        for t in types
+    ):
+        fail(409, 'sales_closed')
+
+
+def allocate_staged_order(conn, event, types, units):
+    # Overlapping baskets lock types in a common order. Ticket foreign keys
+    # already hold KEY SHARE, which is compatible with NO KEY UPDATE.
+    conn.execute('''SELECT id FROM ticket_types WHERE event_id=%s AND id=ANY(%s)
+                    ORDER BY id FOR NO KEY UPDATE''', (event['id'], list(units))).fetchall()
+    require_sale_open(event, types, now(conn))
+    changed = conn.execute('''
+        UPDATE ticket_types t SET allocated=t.allocated+r.quantity
+        FROM unnest(%s::text[], %s::int[]) AS r(id, quantity)
+        WHERE t.event_id=%s AND t.id=r.id AND t.quantity-t.allocated>=r.quantity
+    ''', (list(units), list(units.values()), event['id'])).rowcount
+    if changed != len(units):
+        fail(409, 'sold_out')
+
+
 @bp.post('/events/<event_id>/orders')
 def create_order(event_id):
     conn = db()
@@ -125,10 +184,7 @@ def create_order(event_id):
         # before serving the committed receipt; receipt reads need no inventory lock.
         public_event(conn, event_id)
         return replay_order(conn, previous['response']), 201
-    event = public_event(conn, event_id, lock=True)
-    inventory.expire_event(conn, event)
-    types = conn.execute('''SELECT *, statement_timestamp() AS sale_time FROM ticket_types
-                            WHERE event_id=%s AND id=ANY(%s) ORDER BY id''', (event_id, list(units))).fetchall()
+    event, types, stage_free = checkout_inventory(conn, event_id, units, allow_staging=previous is None)
     if len(types) != len(units):
         fail(400, message='One or more ticket types do not belong to this event.')
     # The organizer confirmed that a buyer may hold multiple orders up to the available stock.
@@ -136,17 +192,18 @@ def create_order(event_id):
         fail(400, 'max_per_order_exceeded')
     if previous:
         fail(409, 'idempotency_conflict')
-    instant = types[0]['sale_time']
-    if instant >= event['starts_at'] or any(
-        (t['sales_start'] and instant < t['sales_start']) or (t['sales_end'] and instant >= t['sales_end'])
-        for t in types
-    ):
-        fail(409, 'sales_closed')
+    require_sale_open(event, types, types[0]['sale_time'])
     if any(units[t['id']] > t['quantity'] - t['allocated'] for t in types):
         fail(409, 'sold_out')
     items = [{'ticket_type_id': t['id'], 'quantity': units[t['id']], 'price_cents': t['price_cents']} for t in types]
-    order = inventory.new_order(conn, event, user['id'], items)
+    create = inventory.stage_free_order if stage_free else inventory.new_order
+    order = create(conn, event, user['id'], items)
     remember(conn, user['id'], 'order', key, fingerprint, {'order_receipt_v1': order['id']})
+    if stage_free:
+        rows = inventory.issued_ticket_rows(conn, order['id'])
+        allocate_staged_order(conn, event, types, units)
+        inventory.emit(conn, event['org_id'], event['id'], 'order.paid', {'order': order})
+        return commit_order_receipt(conn, order, rows), 201
     return finish_order_receipt(conn, order), 201
 
 
@@ -335,7 +392,7 @@ def waitlist(event_id, type_id):
     no_body()
     if request.method in ('POST', 'DELETE'):
         auth(conn, lock_session=True)
-    event = public_event(conn, event_id, lock=True)
+    event = public_event(conn, event_id, lock='exclusive')
     # Even a position read refreshes due holds. Expiry and FIFO promotion use
     # event deadlines, exactly as in the worker, independently of this session.
     inventory.expire_event(conn, event)

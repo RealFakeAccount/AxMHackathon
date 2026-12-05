@@ -1,4 +1,4 @@
-"""Inventory transitions. Each caller holds the parent event row lock until commit."""
+"""Inventory transitions protected by event and ticket-type row locks."""
 import os
 from collections import Counter
 
@@ -51,23 +51,26 @@ def issued_ticket_rows(conn, order_id):
     ''', (order_id,))
 
 
+def insert_tickets(conn, event, order):
+    conn.execute('''
+        INSERT INTO tickets (order_id, event_id, ticket_type_id, holder_email, holder_name, price_cents)
+        SELECT l.order_id, %s, l.ticket_type_id, u.email, u.name, l.price_cents
+        FROM order_lines l CROSS JOIN users u CROSS JOIN LATERAL generate_series(1, l.quantity)
+        WHERE l.order_id = %s AND u.id = %s
+    ''', (event['id'], order['id'], order['user_id']))
+
+
 def issue_tickets(conn, event, order):
     # These writes share one transaction. None needs a result from the preceding write.
     with conn.pipeline():
-        conn.execute('''
-            INSERT INTO tickets (order_id, event_id, ticket_type_id, holder_email, holder_name, price_cents)
-            SELECT l.order_id, %s, l.ticket_type_id, u.email, u.name, l.price_cents
-            FROM order_lines l CROSS JOIN users u CROSS JOIN LATERAL generate_series(1, l.quantity)
-            WHERE l.order_id = %s AND u.id = %s
-        ''', (event['id'], order['id'], order['user_id']))
+        insert_tickets(conn, event, order)
         if order['total_cents']:
             conn.execute("INSERT INTO ledger (org_id, order_id, type, amount_cents) VALUES (%s,%s,'payment',%s)",
                          (event['org_id'], order['id'], order['total_cents']))
         emit(conn, event['org_id'], event['id'], 'order.paid', {'order': order_json(order)})
 
 
-def new_order(conn, event, user_id, items):
-    """Reserve all previously validated items or roll back with the outer transaction."""
+def _insert_order(conn, event, user_id, items, *, allocate):
     amounts = [item['quantity'] for item in items]
     prices = [item['price_cents'] for item in items]
     type_ids = [item['ticket_type_id'] for item in items]
@@ -84,14 +87,29 @@ def new_order(conn, event, user_id, items):
             SELECT created.id, requested.* FROM created CROSS JOIN requested
         ), reserved AS (
             UPDATE ticket_types t SET allocated = t.allocated + r.quantity
-            FROM requested r WHERE t.id = r.type_id
+            FROM requested r WHERE t.id = r.type_id AND %s
         )
         SELECT * FROM created
     ''', (type_ids, amounts, prices, user_id, event['id'], total, 'pending' if total else 'paid',
-          bool(total), int(os.environ.get('ORDER_HOLD_SECONDS', '600')))).fetchone()
+          bool(total), int(os.environ.get('ORDER_HOLD_SECONDS', '600')), allocate)).fetchone()
     row['items'] = items
-    if not total:
+    return row
+
+
+def new_order(conn, event, user_id, items):
+    """Reserve stock and fulfill free orders under the exclusive event lock."""
+    row = _insert_order(conn, event, user_id, items, allocate=True)
+    if not row['total_cents']:
         issue_tickets(conn, event, row)
+    return order_json(row)
+
+
+def stage_free_order(conn, event, user_id, items):
+    """Prepare a free order; stock allocation and webhook enqueue must succeed before commit."""
+    row = _insert_order(conn, event, user_id, items, allocate=False)
+    if row['total_cents']:
+        raise ValueError('Only free orders can stage tickets before stock allocation')
+    insert_tickets(conn, event, row)
     return order_json(row)
 
 
