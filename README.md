@@ -96,25 +96,25 @@ Run `python3 -m checks.checkout_memory` to measure valid single-ticket and multi
 
 ### Recorded local run
 
-On December 5, 2026, `python3 -m checks.rehearse --upgrade` passed all 24 HTTP tests in 46.53 seconds on commit `6129661`. Fresh-clone startup took 5.83 seconds with cached image layers and new database volumes.
+On December 5, 2026, `python3 -m checks.rehearse --upgrade` passed all 25 HTTP tests in 47.04 seconds on commit `39a76a1`. Three component tests covered webhook authorization, rollback on a receipt read failure, and a payment that waited past expiry. Fresh-clone startup took 5.78 seconds with cached image layers and new database volumes.
 
-The rehearsal verified the runtime grants on a fresh database and after upgrading a populated 16.13 volume to 16.16. The original session, paid order, ticket and migration timestamps survived. An owner issued a refund after the upgrade and the ledger balanced. Both runtime services connected over TCP as `gatehouse_app`. The test also verified persistence across a restart, state reset after volume removal, and webhook retry continuity across a worker restart.
+The rehearsal verified the runtime grants on a fresh database and after upgrading a populated 16.13 volume to 16.16. The original session, paid order, ticket and migration timestamps survived. Old order receipts still replayed exactly after payment or ticket check-in. An owner issued a refund after the upgrade and the ledger balanced. Both runtime services connected over TCP as `gatehouse_app`. The test also verified persistence across a restart, state reset after volume removal, and webhook retry continuity across a worker restart.
 
 | Route | p95 with 50 concurrent clients |
 | --- | ---: |
-| Public event list | 29.7 ms |
-| Public event detail | 28.5 ms |
-| Order detail | 37.9 ms |
-| Organization orders | 31.6 ms |
-| Attendees | 36.2 ms |
-| Ledger | 41.7 ms |
-| Order creation, one event | 110.9 ms |
+| Public event list | 29.0 ms |
+| Public event detail | 34.6 ms |
+| Order detail | 43.5 ms |
+| Organization orders | 42.6 ms |
+| Attendees | 86.4 ms |
+| Ledger | 49.8 ms |
+| Order creation, one event | 123.0 ms |
 
-Each route had 200 timed requests on the seeded fixture. A separate burst of 50 orders across 50 events recorded a p95 of 47.9 ms. These measurements came from the local Docker Desktop environment.
+Each route had 200 timed requests on the seeded fixture. A separate burst of 50 orders across 50 events recorded a p95 of 49.0 ms. These measurements came from the local Docker Desktop environment.
 
 ### Checkout memory on valid orders
 
-The December 5 diagnostic ran 36 bookings on one Gunicorn worker with one serving thread. Each size had three paid and three free bookings per measurement pass. The 100-ticket case used an organizer-configured per-type limit of 25.
+Before the checkout optimization, the December 5 diagnostic ran 36 bookings on one Gunicorn worker with one serving thread. Each size had three paid and three free bookings per measurement pass. The 100-ticket case used an organizer-configured per-type limit of 25.
 
 | Tickets per type | Largest request RSS increase | Peak traced Python allocations | Median free checkout | Free checkout response |
 | --- | ---: | ---: | ---: | ---: |
@@ -122,7 +122,7 @@ The December 5 diagnostic ran 36 bookings on one Gunicorn worker with one servin
 | 10 Adult + 10 Youth | 12 KiB | 66.3 KiB | 5.91 ms | 9,824 B |
 | 25 each of 4 types | 56 KiB | 220.2 KiB | 8.64 ms | 47,440 B |
 
-The highest worker RSS observed during a measured request was 50.07 MiB. RSS growth depends on memory the worker can reuse. These serial measurements cover the API through response serialization. A separate 50-buyer check measured the full API container during concurrent checkout, payment, replay and order retrieval. [Concurrent checkout results](docs/benchmarks/checkout-concurrency.md)
+The highest worker RSS observed during a measured request was 50.07 MiB. RSS growth depends on memory the worker can reuse. The 50-buyer benchmark compares the baseline and optimized versions on the same orders and reports checkout latency, replay storage and full API-container memory. Reproduce it with `python3 -m checks.checkout_concurrency`. [Concurrent checkout results](docs/benchmarks/checkout-concurrency.md)
 
 ## Configuration and limits
 
