@@ -42,14 +42,13 @@ def read_order(conn, order_id):
     return conn.execute(ORDER_SELECT + ' WHERE o.id = %s', (order_id,)).fetchone()
 
 
-def issued_ticket_receipt(conn, order_id):
-    """Return the tickets as issued, including after check-in or refund."""
-    rows = conn.execute('''
+def issued_ticket_rows(conn, order_id):
+    """Buffer the original ticket fields in a client-side cursor before commit."""
+    return conn.execute('''
         SELECT id, order_id, event_id, ticket_type_id, holder_email, holder_name, price_cents,
                code, created_at, 'valid' AS status, NULL::timestamptz AS checked_in_at
         FROM tickets WHERE order_id = %s ORDER BY created_at, id
     ''', (order_id,))
-    return [ticket_json(row) for row in rows]
 
 
 def issue_tickets(conn, event, order):
