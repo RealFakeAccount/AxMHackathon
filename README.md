@@ -1,16 +1,16 @@
 # Gatehouse
 
-Gatehouse is a multi-tenant ticketing API. Organizers publish events and ticket types, buyers reserve and pay for tickets, and venue staff check attendees in. The API listens on port 8080.
+Gatehouse is a multi-tenant ticketing API. Organizers publish events and ticket types, buyers reserve and pay for tickets, and venue staff check attendees in. The API listens on port 8080. The [API contract](Build%20spec.md) defines the endpoints, roles, and response formats. The [security review](security.md) covers the controls, review tools, and dependency findings.
 
 ## Run
 
-From the repository root, run:
+Start all services from the repository root.
 
 ```sh
 docker compose up
 ```
 
-In another terminal, check readiness:
+Check readiness in another terminal.
 
 ```sh
 curl -fsS http://localhost:8080/api/health
@@ -21,7 +21,7 @@ Compose builds the Python services, initializes PostgreSQL 16.16 and starts the 
 
 ## A complete sale
 
-With Gatehouse running, this example uses the standalone HTTP client shipped with the checks. Run it from the repository root using Python 3.9 or later.
+This example creates a venue and a buyer, publishes a show with one $25 ticket, pays for it, and reads the venue’s net ledger total in cents. With Gatehouse running, execute it from the repository root using Python 3.9 or later. [HTTP client](checks/client.py)
 
 ```sh
 python3 - <<'PY'
@@ -48,26 +48,32 @@ PY
 # paid 1 2500
 ```
 
-## Architecture
+## How a ticket sale works
 
-Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process. The API and background worker share the same Python code and Dockerfile. The worker runs hold expiry and webhook delivery independently. The Dockerfile pins the Python 3.12.16 base by digest, installs Debian security updates, and checks the OpenSSL version against DSA-6682-1. The build compiles Psycopg against Debian’s libpq, so it loads the same patched OpenSSL library that handles webhook HTTPS. The build removes pip and its bundled installer after installing the application dependencies. The API and worker connect as `gatehouse_app` on the private Compose network. A one-shot migration service uses a private Unix socket shared with the database. It runs with a read-only filesystem and no network interface beyond loopback. It connects as `postgres` for role setup and legacy ownership transfer, closes that connection, and applies versioned SQL in a new session as `gatehouse_migrator`. The API and worker receive only the runtime credential.
+1. **Reserve.** The order handler combines duplicate ticket-type lines and checks the buyer’s idempotency key. A new order then locks the published event row. It clears expired holds, checks availability, and saves the unit price and quantity for each line. An order with a positive total starts as `pending`. Repeating the successful request with the same key and normalized items returns its original response. [Order handler](app/commerce.py) · [Inventory](app/inventory.py)
+2. **Pay.** The payment handler takes a shared lock on the event. Buyers can pay different reserved orders at the same time. For a pending, unexpired order, a successful mock payment marks it paid, issues a ticket per unit, writes one payment entry, and queues deliveries for subscribed webhooks. These writes commit together. A zero-price order issues its tickets at reservation time and has no payment ledger entry. [Payment handler](app/commerce.py) · [Transaction handling](app/db.py)
+3. **Admit or release.** At the door, staff scan a ticket code to mark it checked in. When a hold expires or a refund releases inventory, queued buyers receive the released units in the order they joined. The worker sends webhook deliveries independently of the HTTP request. [Check-in](app/attendees.py) · [Inventory](app/inventory.py) · [Worker](app/worker.py)
 
-To upgrade an existing Compose deployment, run `docker compose up -d --build --wait` from its original project directory. Compose reuses its existing data and credential volumes. Grants are applied to the existing tables, including the ledger and migration history.
+Two buyers competing for the last ticket must pass through the same event lock. A database constraint keeps the allocated count between zero and capacity, and a unique index allows one payment entry per order. The concurrency test races both buyers and then two payment requests. It reads back the tickets, remaining stock and ledger to check the result. [Database constraints](db/001_gatehouse.sql) · [Last-ticket test](checks/test_sale.py)
 
-| Module | Responsibility |
+## Runtime and source map
+
+Compose starts four services. PostgreSQL stores the event catalog, holds, tickets, ledger and webhook queue. A one-shot migration service prepares the schema before Gunicorn starts serving the Flask app. Each Gunicorn process has its own Psycopg connection pool. The worker uses the same application code and polls independently for expired holds and due webhook deliveries. [Compose services](docker-compose.yml) · [Flask entry point](app/__init__.py) · [Connection handling](app/db.py)
+
+| Area | Implementation |
 | --- | --- |
-| `app/identity.py`, `app/common.py` | Accounts, expiring bearer sessions, memberships, tenant visibility, common errors and signed keyset cursors |
-| `app/catalog.py` | Event publication, time-zone conversion, ticket types and availability |
-| `app/commerce.py`, `app/inventory.py` | Orders, idempotent responses, inventory holds, ticket issuance, refunds, ledger and FIFO promotion |
-| `app/attendees.py` | Check-in, search, CSV import/export and covers |
-| `app/webhooks.py`, `app/worker.py` | Transactional delivery records, network policy, signing, attempts and retry scheduling |
-| `db/`, `app/migrate.py` | Schema, constraints, indexes, database bootstrap and versioned migrations |
+| Accounts and organizations | Registration, sessions and membership changes live in [identity](app/identity.py). [Shared request helpers](app/common.py) handle authentication, tenant visibility, validation and signed pagination cursors. |
+| Catalog | [Catalog routes](app/catalog.py) manage draft and published events, local time conversion, ticket types and availability. |
+| Checkout and accounting | [Commerce routes](app/commerce.py) handle requests. [Inventory operations](app/inventory.py) reserve units, issue tickets, apply refunds and promote the waitlist. |
+| Venue operations | [Attendee routes](app/attendees.py) handle check-in, attendee search, CSV imports and exports, and event covers. |
+| Delivery and background work | [Webhook code](app/webhooks.py) queues, signs and records deliveries. The [worker](app/worker.py) runs the delivery and expiry loops. |
+| Database | The [migration runner](app/migrate.py) applies numbered [SQL migrations](db/). The API and worker use a separate runtime database role. |
 
-Every operation that changes an event’s inventory takes a lock on its event row. Availability, orders, ticket issuance, money and pending webhook deliveries change within the same transaction. An allocation constraint prevents reserved and issued tickets from exceeding capacity. A unique payment index guards against duplicate charges. On the ledger, the runtime role has only `SELECT` and `INSERT`. The migration role owns the table and its append-only trigger. Refunds and expiry promote the FIFO waitlist before released inventory becomes publicly available.
+To upgrade an existing Compose deployment, run `docker compose up -d --build --wait` from its original project directory. Compose reuses its existing data and credential volumes.
 
 ## Verification
 
-Run the committed-checkout rehearsal from the repository root:
+Rehearse the committed checkout from the repository root.
 
 ```sh
 python3 -m checks.rehearse
@@ -77,24 +83,22 @@ It clones the current commit locally and assigns a private Compose project and e
 
 To also rehearse an in-place upgrade, run `python3 -m checks.rehearse --upgrade` from a clone with the original release in its Git history. It creates a paid ticket on a disposable 16.13 instance, upgrades that volume to 16.16, verifies the session, ticket and migration history, and issues a refund using the restricted runtime role.
 
-For a quick check against the running development service:
+For a quick check, run these commands against the development service.
 
 ```sh
 python3 -m unittest -v checks.test_sale
 python3 -m checks.performance
 ```
 
-The performance checks create disposable test records. The full benchmark seeds one organization with 100 events, 10,000 tickets and 5,000 ledger entries. Each timed operation uses HTTP. See [HARNESS.md](HARNESS.md) for the test map and [DECISIONS.md](DECISIONS.md) for behavior the brief leaves open.
+The performance checks create disposable test records. The full benchmark seeds one organization with 100 events, 10,000 tickets and 5,000 ledger entries. Each timed operation uses HTTP. See the [agent and test guide](HARNESS.md) and the [organizer rulings and design decisions](DECISIONS.md).
 
 Run `python3 -m checks.checkout_memory` to measure valid single-ticket and multi-type bookings on a disposable, single-worker API. The check measures free checkout, paid checkout, idempotent replay and order retrieval. It samples worker RSS and Python allocations in separate passes and verifies inventory, ticket issuance and ledger totals after each booking.
 
 ### Recorded local run
 
-On December 5, 2026, `python3 -m checks.rehearse --upgrade` passed all 24 HTTP tests in 46.53 seconds on commit `6129661`. The separate webhook regression check verified that the organization lock survives through registration and that an owner demoted during destination validation receives 403. Fresh-clone startup took 5.83 seconds with cached image layers and new database volumes.
+On December 5, 2026, `python3 -m checks.rehearse --upgrade` passed all 24 HTTP tests in 46.53 seconds on commit `6129661`. Fresh-clone startup took 5.83 seconds with cached image layers and new database volumes.
 
 The rehearsal verified the runtime grants on a fresh database and after upgrading a populated 16.13 volume to 16.16. The original session, paid order, ticket and migration timestamps survived. An owner issued a refund after the upgrade and the ledger balanced. Both runtime services connected over TCP as `gatehouse_app`. The test also verified persistence across a restart, state reset after volume removal, and webhook retry continuity across a worker restart.
-
-The running API and worker shared identical filesystem layers. Their Debian OpenSSL package was `3.5.10-1~deb13u1`, the fixed version for DSA-6682-1. Python and Debian libpq 17.12 loaded the same system TLS libraries. APT reported zero pending upgrades. OSV-Scanner 2.3.8 matched 91 advisory groups across 97 Debian packages and zero across 13 Python distributions. OSV listed no Debian 13 fixed version for those matches. Application reachability was outside this package scan. [Debian advisory](https://security-tracker.debian.org/tracker/DSA-6682-1)
 
 | Route | p95 with 50 concurrent clients |
 | --- | ---: |

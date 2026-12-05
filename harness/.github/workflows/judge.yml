@@ -1,0 +1,27 @@
+name: Judge
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Rehearse the harness offline
+        run: ./harness selftest
+      - name: Judge the committed entry from a fresh clone
+        if: ${{ hashFiles('docs/verification.md') != '' }}
+        run: ./harness judge
+      - name: Keep command receipts
+        if: ${{ always() && hashFiles('.harness/evidence/*.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: judge-evidence
+          path: .harness/evidence/*.json
+          include-hidden-files: true
