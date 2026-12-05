@@ -2,6 +2,13 @@
 
 These choices apply where the kickoff brief leaves implementation or response details open.
 
+## Organizer rulings
+
+- **Email verification.** The organizer confirmed that registration requires no mailbox verification. Gatehouse issues a bearer token at registration and uses the registered email for imported tickets and staff membership without a mailbox challenge.
+- **Unpaid orders.** The organizer confirmed that `max_per_order` applies independently to each ticket type in each order. With 20 Adult tickets available and a per-order limit of 10, one buyer may hold two pending orders of 10 using distinct idempotency keys. Replaying a successful key returns its original order. A fresh request for another unit then receives `409 sold_out`.
+
+## Implementation choices
+
 - Email addresses are stripped of surrounding whitespace and stored in lowercase. Holder and buyer remain separate identities, so a complimentary ticket can be claimed by email through the holder’s account.
 - Event edits that change only the time zone retain the displayed wall times and recompute UTC. Wall times use minute precision unless seconds or fractions are needed. A sales window includes its start and excludes its end.
 - Public and administrative lists use a stable `(created_at, id)` order. Cursors are authenticated and scoped to the route, filters and bearer session. A cursor remains valid across restarts.

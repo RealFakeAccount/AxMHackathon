@@ -47,6 +47,7 @@ def register():
                         (email, name, password_hash)).fetchone()
     if not user:
         fail(409, "email_taken")
+    # The organizer confirmed registration issues a session without a mailbox challenge.
     return {"user": user, "token": issue_token(conn, user["id"])}, 201
 
 

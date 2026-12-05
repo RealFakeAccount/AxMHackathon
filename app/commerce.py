@@ -98,6 +98,7 @@ def create_order(event_id):
                          (event_id, list(units))).fetchall()
     if len(types) != len(units):
         fail(400, message='One or more ticket types do not belong to this event.')
+    # The organizer confirmed that a buyer may hold multiple orders up to the available stock.
     if any(units[t['id']] > t['max_per_order'] for t in types):
         fail(400, 'max_per_order_exceeded')
     if previous:

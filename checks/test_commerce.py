@@ -48,6 +48,25 @@ class CommerceCases(unittest.TestCase):
     def read_my_orders(self, token):
         return self.send('GET', '/api/me/orders', 200, token)['items']
 
+    def test_one_buyer_can_hold_two_orders_of_ten(self):
+        adult = self.client.ticket_type(self.org, self.event, self.owner, name='Adult',
+                                        price_cents=100, quantity=20, max_per_order=10)['id']
+        self.client.publish(self.org, self.event, self.owner)
+        first_key, second_key = uuid4().hex, uuid4().hex
+        first = self.order([(adult, 10)], key=first_key)
+        second = self.order([(adult, 10)], key=second_key)
+        self.assertNotEqual(first['order']['id'], second['order']['id'])
+        self.assertEqual(self.order([(adult, 10)], key=first_key), first)
+        self.assertEqual(self.order([(adult, 1)], expected=409)['error']['code'], 'sold_out')
+
+        orders = self.read_my_orders(self.buyer)
+        self.assertCountEqual([o['id'] for o in orders], [first['order']['id'], second['order']['id']])
+        for order in orders:
+            self.assertEqual(order['status'], 'pending')
+            self.assertEqual([(i['ticket_type_id'], i['quantity']) for i in order['items']], [(adult, 10)])
+        detail = self.send('GET', f'/api/events/{self.event}', 200)
+        self.assertEqual(detail['ticket_types'][0]['remaining'], 0)
+
     def test_order_replay_line_normalization_and_rollback(self):
         first = self.ticket_type(150, 3, 'First')
         second = self.ticket_type(225, 1, 'Second')
