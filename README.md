@@ -98,21 +98,23 @@ Run `python3 -m checks.checkout_memory` to measure valid single-ticket and multi
 
 ### Recorded local run
 
-On December 5, 2026, `python3 -m checks.rehearse --upgrade` passed all 25 HTTP tests in 47.04 seconds on commit `39a76a1`. Three component tests covered webhook authorization, rollback on a receipt read failure, and a payment that waited past expiry. Fresh-clone startup took 5.78 seconds with cached image layers and new database volumes.
+On December 5, 2026, `python3 -m checks.rehearse --upgrade` passed 34 HTTP tests and 12 database component tests on commit `41c5a7c`. The HTTP suite took 49.38 seconds. The checks covered inherited team access, webhook recipients after team changes, and refund authorization after an event moved. Fresh-clone startup took 6.44 seconds with cached image layers and new database volumes.
 
 The rehearsal verified the runtime grants on a fresh database and after upgrading a populated 16.13 volume to 16.16. The original session, paid order, ticket and migration timestamps survived. Old order receipts still replayed exactly after payment or ticket check-in. An owner issued a refund after the upgrade and the ledger balanced. Both runtime services connected over TCP as `gatehouse_app`. The test also verified persistence across a restart, state reset after volume removal, and webhook retry continuity across a worker restart.
 
 | Route | p95 with 50 concurrent clients |
 | --- | ---: |
-| Public event list | 29.0 ms |
-| Public event detail | 34.6 ms |
-| Order detail | 43.5 ms |
-| Organization orders | 42.6 ms |
-| Attendees | 86.4 ms |
-| Ledger | 49.8 ms |
-| Order creation, one event | 123.0 ms |
+| Public event list | 23.9 ms |
+| Public event detail | 21.9 ms |
+| Order detail | 34.0 ms |
+| Organization orders | 49.8 ms |
+| Attendees | 42.2 ms |
+| Ledger | 44.6 ms |
+| Team lead’s organization orders | 40.2 ms |
+| Team lead’s ledger | 33.2 ms |
+| Order creation, one event | 89.0 ms |
 
-Each route had 200 timed requests on the seeded fixture. A separate burst of 50 orders across 50 events recorded a p95 of 49.0 ms. These measurements came from the local Docker Desktop environment.
+Each route had 200 timed requests on the seeded fixture. A separate burst of 50 orders across 50 events recorded a p95 of 51.6 ms. These measurements came from the local Docker Desktop environment.
 
 ### Checkout memory on valid orders
 
@@ -135,4 +137,4 @@ The highest worker RSS observed during a measured request was 50.07 MiB. RSS gro
 | `WEBHOOK_ALLOWED_HOSTS` | empty | Exact, case-insensitive hostnames exempt from the private-address restriction |
 | `GATEHOUSE_API_PORT` | 8080 | Host loopback port used by Compose |
 
-Payments follow the organizer’s mock-card contract. Inventory writes to one popular event serialize. Webhook delivery can repeat after an uncertain acknowledgment, so consumers should deduplicate using the signed event ID. Deployment latency depends on host resources and the image cache. The local checks cover the kickoff brief. Organizers run the hidden suite and provide any subsequent addenda.
+Payments follow the organizer’s mock-card contract. Inventory writes to one popular event serialize. Webhook delivery can repeat after an uncertain acknowledgment, so consumers should deduplicate using the signed event ID. Deployment latency depends on host resources and the image cache. The local checks cover the kickoff brief and Teams addendum. Organizers run the hidden suite.

@@ -1,5 +1,11 @@
 # Checkout with 50 concurrent buyers
 
+## Teams addendum
+
+At revision `41c5a7c`, the 50-buyer run completed all 800 orders and issued 48,000 tickets. All 56 batches matched the earlier optimized run’s HTTP response byte totals. Each replay record occupied 65 bytes. Peak sampled API-container memory was 168.5 MiB, with zero worker restarts or out-of-memory events. [Raw measurements](checkout-50-buyers-teams.jsonl)
+
+For 50 buyers each checking out 100 free tickets at the same event, p95 was 513.6 and 514.3 ms across the two passes. This exceeded 500 ms in both passes. The brief measures its latency target on the seeded workload, where same-event order creation took 89.0 ms p95. [Seeded results](../../README.md#recorded-local-run)
+
 ## After the checkout change
 
 Both runs used 50 distinct buyers per batch, two basket shapes, one or 50 events, and two passes in opposite case order. All 800 orders completed and issued 48,000 tickets. Every one of the 56 measured batches returned the same total HTTP response bytes as its baseline counterpart. Every worker survived, with zero out-of-memory events. The application revision was `2e01941`. The untimed storage query recognizes both receipt formats.
