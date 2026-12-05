@@ -7,7 +7,7 @@ from flask import Blueprint
 from . import inventory, webhooks
 from .common import auth, body, fail
 from .db import db
-from .identity import email_value
+from .identity import QUOTED_LOCAL, email_value
 
 bp = Blueprint("transfers", __name__)
 
@@ -18,9 +18,8 @@ def recipient_email(value):
     # A transfer gives the destination exclusive access to the admission code.
     # Check mailbox syntax without depending on DNS or an existing account.
     atom = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~\-\u0080-\U0010ffff]+"
-    quoted = r'"(?:[^"\\\x00-\x1f\x7f]|\\[\x21-\x7e])*"'
     if not email.isprintable() or len(local.encode()) > 64 or not re.fullmatch(
-        rf"(?:{atom}(?:\.{atom})*|{quoted})", local
+        rf"(?:{atom}(?:\.{atom})*|{QUOTED_LOCAL})", local
     ):
         fail(400)
     try:

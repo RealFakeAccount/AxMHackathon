@@ -133,6 +133,18 @@ class TicketTransfers(unittest.TestCase):
             self.assertEqual(self.move(ticket, self.buyer, email, 400)["error"]["code"], "validation_error")
         self.assertEqual(self.read(ticket, self.buyer), ticket)
 
+    def test_quoted_mailbox_can_register_after_transfer_and_claim_ticket(self):
+        tickets = self.issue(2)["tickets"]
+        for local, ticket in zip(('"pat smith"', '"pat@desk"'), tickets):
+            email = local + "@" + uuid4().hex + ".example"
+            self.move(ticket, self.buyer, email)
+            credentials = {"email": email, "password": uuid4().hex}
+            self.api.expect(201, "POST", "/api/auth/register", dict(credentials, name="Holder"))
+            signed_in = self.api.expect(200, "POST", "/api/auth/login", credentials)
+            claimed = self.read(ticket, signed_in)
+            self.assertEqual(claimed["holder_email"], email)
+            self.assertNotEqual(claimed["code"], ticket["code"])
+
     def test_transferred_code_follows_staff_team_scope(self):
         base = f"/api/orgs/{self.org}"
         staff = self.api.user("Staff")

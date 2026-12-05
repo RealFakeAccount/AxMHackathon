@@ -13,9 +13,14 @@ bp = Blueprint("identity", __name__)
 DUMMY_HASH = generate_password_hash(secrets.token_urlsafe(32), method="scrypt")
 
 
+QUOTED_LOCAL = r'"(?:[^"\\\x00-\x1f\x7f]|\\[\x20-\x7e])*"'
+
+
 def email_value(value):
     email = text_value(value, 254).strip().lower()
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+", email) or len(email.encode()) > 254:
+    # The delivery address and the recipient's sign-in must use the same identity,
+    # including a quoted local part containing a space or an @ character.
+    if not re.fullmatch(rf"(?:[^@\s]+|{QUOTED_LOCAL})@[^@\s]+", email) or len(email.encode()) > 254:
         fail(400)
     return email
 
