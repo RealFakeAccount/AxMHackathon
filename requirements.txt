@@ -21,6 +21,8 @@ pillow==13.0.0
     # via -r requirements.in
 psycopg==3.3.9
     # via -r requirements.in
+psycopg-c==3.3.9
+    # via psycopg
 psycopg-pool==3.3.3
     # via psycopg
 typing-extensions==4.16.0

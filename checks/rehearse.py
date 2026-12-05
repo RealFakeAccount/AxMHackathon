@@ -66,7 +66,7 @@ def rehearse(repo, checkout, *, upgrade=False):
                           capture=True).stdout.strip()
             driver = command([*base, "exec", "-T", service, "python", "-c",
                               "from importlib.util import find_spec\nfrom psycopg import pq\n"
-                              "assert pq.__impl__ == 'python'\n"
+                              "assert pq.__impl__ == 'c'\n"
                               "assert all(find_spec(m) is None for m in ('pip', 'ensurepip'))\n"
                               "print(pq.version_pretty(pq.version()))"], capture=True).stdout.strip()
             print(f"{service}: libssl3t64 {package}, Python TLS {tls}, system libpq {driver}", flush=True)
