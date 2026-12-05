@@ -27,6 +27,9 @@ def recipient_email(value):
         if domain.startswith("[") and domain.endswith("]"):
             literal = domain[1:-1]
             if literal.startswith("ipv6:"):
+                # SMTP address literals have no host-local interface identifier.
+                if "%" in literal:
+                    fail(400)
                 ipaddress.IPv6Address(literal[5:])
             else:
                 ipaddress.IPv4Address(literal)

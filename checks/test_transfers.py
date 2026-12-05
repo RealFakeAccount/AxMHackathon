@@ -128,7 +128,8 @@ class TicketTransfers(unittest.TestCase):
 
     def test_invalid_destination_keeps_holder_and_active_code(self):
         ticket = self.issue()["tickets"][0]
-        for email in ("pat@example..com", "pat@-bad.example", "p..at@example.com", "p,at@example.com"):
+        for email in ("pat@example..com", "pat@-bad.example", "p..at@example.com", "p,at@example.com",
+                      "pat@[IPv6:fe80::1%en0]"):
             self.assertEqual(self.move(ticket, self.buyer, email, 400)["error"]["code"], "validation_error")
         self.assertEqual(self.read(ticket, self.buyer), ticket)
 
