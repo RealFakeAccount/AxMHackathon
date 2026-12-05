@@ -33,7 +33,10 @@ def recipient_email(value):
             else:
                 ipaddress.IPv4Address(literal)
         else:
-            labels = domain.encode("idna").decode("ascii").split(".")
+            wire_domain = domain.encode("idna")
+            if len(wire_domain) > 253 or len(local.encode()) + 1 + len(wire_domain) > 254:
+                fail(400)
+            labels = wire_domain.decode("ascii").split(".")
             if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
                 fail(400)
     except (ValueError, UnicodeError):
