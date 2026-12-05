@@ -61,7 +61,7 @@ Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process.
 | `app/webhooks.py`, `app/worker.py` | Transactional delivery records, network policy, signing, attempts and retry scheduling |
 | `db/`, `app/migrate.py` | Schema, constraints, indexes, database bootstrap and versioned migrations |
 
-Every operation that changes an event’s inventory takes a lock on its event row. Availability, orders, ticket issuance, money and pending webhook deliveries change within the same transaction. An allocation constraint prevents reserved and issued tickets from exceeding capacity. A unique payment index adds a second guard against duplicate charges. Refunds and expiry promote the FIFO waitlist before released inventory becomes publicly available.
+Every operation that changes an event’s inventory takes a lock on its event row. Availability, orders, ticket issuance, money and pending webhook deliveries change within the same transaction. An allocation constraint prevents reserved and issued tickets from exceeding capacity. A unique payment index guards against duplicate charges. PostgreSQL rejects updates, deletes and truncation of ledger entries. Refunds and expiry promote the FIFO waitlist before released inventory becomes publicly available.
 
 ## Verification
 

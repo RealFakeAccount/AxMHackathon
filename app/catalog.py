@@ -41,7 +41,7 @@ def parse_zone(value):
     name = text_value(value, 256)
     try:
         return ZoneInfo(name)
-    except (ValueError, ZoneInfoNotFoundError):
+    except (OSError, ValueError, ZoneInfoNotFoundError):
         fail(400, message="Unknown time zone")
 
 

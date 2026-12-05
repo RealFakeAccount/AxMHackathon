@@ -1,5 +1,6 @@
 import unittest
 import uuid
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -55,6 +56,53 @@ class LastTicketTest(unittest.TestCase):
         ledger = client.expect(200, "GET", f"/api/orgs/{org}/ledger", token=owner)
         self.assertEqual(ledger["summary"], {"gross_cents": 2500, "refunded_cents": 0, "net_cents": 2500})
         self.assertEqual(len(ledger["items"]), 1)
+
+
+    def test_refund_error_precedence_and_ownership(self):
+        api = Client()
+        owner, staff, outsider, buyer = [api.user() for _ in range(4)]
+        token = owner["token"]
+        org = api.org(token)["id"]
+        api.expect(201, "POST", f"/api/orgs/{org}/members", {"email": staff["user"]["email"], "role": "staff"}, token)
+        event = api.event(org, token)["id"]
+        kind = api.ticket_type(org, event, token)["id"]
+        api.publish(org, event, token)
+        sale = api.expect(201, "POST", f"/api/events/{event}/orders",
+                          {"items": [{"ticket_type_id": kind, "quantity": 1}]}, buyer["token"],
+                          {"Idempotency-Key": uuid.uuid4().hex})
+        path = "/api/orders/" + sale["order"]["id"]
+        api.expect(200, "POST", path + "/pay", {"card_number": "4242424242424242"}, buyer["token"])
+        refund = f"/api/orgs/{org}/orders/{sale['order']['id']}/refunds"
+        headers = {"Idempotency-Key": uuid.uuid4().hex, "Content-Type": "application/json"}
+        for person, status, code in [(None, 401, "unauthenticated"), (outsider, 404, "not_found"),
+                                     (staff, 403, "forbidden"), (owner, 400, "validation_error")]:
+            with self.subTest(status=status):
+                actual, response = api.call("POST", refund, b"{", person["token"] if person else None, headers)
+                self.assertEqual((actual, response["error"]["code"]), (status, code))
+                self.assertIsInstance(response["error"]["message"], str)
+        for person in (owner, staff):
+            api.expect(200, "GET", path, token=person["token"])
+            self.assertEqual(api.call("POST", path + "/cancel", token=person["token"])[0], 403)
+        self.assertEqual(api.call("GET", path, token=outsider["token"])[0], 404)
+        self.assertEqual(api.expect(200, "GET", path, token=token)["order"]["status"], "paid")
+        self.assertEqual(api.expect(200, "GET", f"/api/orgs/{org}/ledger", token=token)["summary"]["net_cents"], 2500)
+
+    def test_sales_window_failure_preserves_key_and_inventory(self):
+        api = Client()
+        token = api.user()["token"]
+        org = api.org(token)["id"]
+        event = api.event(org, token)["id"]
+        tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat().replace("+00:00", "Z")
+        kind = api.ticket_type(org, event, token, sales_start=tomorrow)["id"]
+        api.publish(org, event, token)
+        body = {"items": [{"ticket_type_id": kind, "quantity": 1}]}
+        headers = {"Idempotency-Key": uuid.uuid4().hex}
+        path = f"/api/events/{event}/orders"
+        status, result = api.call("POST", path, body, token, headers)
+        self.assertEqual((status, result["error"]["code"]), (409, "sales_closed"))
+        self.assertEqual(api.expect(200, "GET", f"/api/events/{event}")["ticket_types"][0]["remaining"], 1)
+        api.expect(200, "PATCH", f"/api/orgs/{org}/events/{event}/ticket-types/{kind}", {"sales_start": None}, token)
+        api.expect(201, "POST", path, body, token, headers)
 
 
 if __name__ == "__main__":
