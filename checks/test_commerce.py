@@ -1,10 +1,12 @@
 """Exercise the public order lifecycle using isolated organizations and real HTTP requests."""
+import json
 import os
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from threading import Barrier
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from checks.client import Client
@@ -94,6 +96,41 @@ class CommerceCases(unittest.TestCase):
         self.assertEqual(self.order([(first, 1)], 409, key=key)['error']['code'], 'idempotency_conflict')
         self.assertEqual(self.order([('unknown-type', 1)], 400, key=key)['error']['code'], 'validation_error')
         self.assertEqual(self.order([(first, 1)], token=self.owner, key=key)['order']['total_cents'], 150)
+
+    def test_free_order_replays_original_bytes_after_check_in_and_refund(self):
+        adult = self.ticket_type(0, 20, 'Adult')
+        youth = self.ticket_type(0, 20, 'Youth')
+        self.client.publish(self.org, self.event, self.owner)
+        key = uuid4().hex
+        error = self.order([(adult, 6), (adult, 5)], 400, key=key)
+        self.assertEqual(error['error']['code'], 'max_per_order_exceeded')
+
+        def receipt(lines):
+            payload = {'items': [{'ticket_type_id': typ, 'quantity': qty} for typ, qty in lines]}
+            req = Request(f'{self.client.base}/api/events/{self.event}/orders', method='POST',
+                          data=json.dumps(payload).encode(), headers={
+                              'Authorization': 'Bearer ' + self.buyer, 'Content-Type': 'application/json',
+                              'Idempotency-Key': key,
+                          })
+            with urlopen(req, timeout=12) as response:
+                self.assertEqual(response.status, 201)
+                return response.read()
+
+        original = receipt([(youth, 10), (adult, 10)])
+        order = json.loads(original)
+        self.assertCountEqual([t['ticket_type_id'] for t in order['tickets']], [adult] * 10 + [youth] * 10)
+        scanned, refunded = order['tickets'][:2]
+        self.send('POST', self.manage + '/check-in', 200, self.owner, {'code': scanned['code']})
+        self.refund(order['order'], [refunded])
+        self.send('PATCH', f'{self.manage}/ticket-types/{adult}', 200, self.owner,
+                  {'price_cents': 100, 'max_per_order': 1})
+        current = self.send('GET', '/api/orders/' + order['order']['id'], 200, self.buyer)
+        self.assertEqual(current['order']['status'], 'partially_refunded')
+        states = {t['id']: t['status'] for t in current['tickets']}
+        self.assertEqual((states[scanned['id']], states[refunded['id']]), ('checked_in', 'void'))
+        self.assertEqual(receipt([(adult, 4), (youth, 10), (adult, 6)]), original)
+        self.send('POST', self.manage + '/cancel', 200, self.owner)
+        self.assertEqual(self.order([(adult, 10), (youth, 10)], 404, key=key)['error']['code'], 'not_found')
 
     def test_refund_is_atomic_and_event_cancellation_balances_ledger(self):
         vip = self.ticket_type(750, 2, 'VIP')

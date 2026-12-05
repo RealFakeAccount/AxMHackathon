@@ -63,6 +63,23 @@ def remember(conn, user_id, operation, key, fingerprint, response):
                     VALUES (%s,%s,%s,%s,%s)''', (user_id, operation, key, fingerprint, Jsonb(response)))
 
 
+def creation_receipt(conn, order):
+    tickets = [] if order['total_cents'] else inventory.issued_ticket_receipt(conn, order['id'])
+    return {'order': order, 'tickets': tickets}
+
+
+def replay_order(conn, receipt):
+    order_id = receipt.get('order_receipt_v1')
+    if order_id is None:
+        # Older rows retain the original body, including its exact ticket sequence.
+        return receipt
+    order = inventory.read_order(conn, order_id)
+    # Only status and card_last4 can change on an order after creation.
+    order['status'] = 'pending' if order['total_cents'] else 'paid'
+    order['card_last4'] = None
+    return creation_receipt(conn, inventory.order_json(order))
+
+
 def normalize_items(lines):
     if not isinstance(lines, list) or not lines:
         fail(400, message='items must be a nonempty list.')
@@ -89,13 +106,17 @@ def create_order(event_id):
     data = body({'items'}, {'items'})
     key = idempotency_key()
     units = normalize_items(data['items'])
-    event = public_event(conn, event_id, lock=True)
     fingerprint, previous = prior_result(conn, user['id'], 'order', key, [event_id, units])
     if previous and previous['fingerprint'] == fingerprint:
-        return previous['response'], 201
+        # The key may have waited on another request. Recheck event visibility
+        # before serving the committed receipt; receipt reads need no inventory lock.
+        public_event(conn, event_id)
+        conn.commit()
+        return replay_order(conn, previous['response']), 201
+    event = public_event(conn, event_id, lock=True)
     inventory.expire_event(conn, event)
-    types = conn.execute('SELECT * FROM ticket_types WHERE event_id=%s AND id=ANY(%s) ORDER BY id',
-                         (event_id, list(units))).fetchall()
+    types = conn.execute('''SELECT *, statement_timestamp() AS sale_time FROM ticket_types
+                            WHERE event_id=%s AND id=ANY(%s) ORDER BY id''', (event_id, list(units))).fetchall()
     if len(types) != len(units):
         fail(400, message='One or more ticket types do not belong to this event.')
     # The organizer confirmed that a buyer may hold multiple orders up to the available stock.
@@ -103,7 +124,7 @@ def create_order(event_id):
         fail(400, 'max_per_order_exceeded')
     if previous:
         fail(409, 'idempotency_conflict')
-    instant = now(conn)
+    instant = types[0]['sale_time']
     if instant >= event['starts_at'] or any(
         (t['sales_start'] and instant < t['sales_start']) or (t['sales_end'] and instant >= t['sales_end'])
         for t in types
@@ -112,9 +133,12 @@ def create_order(event_id):
     if any(units[t['id']] > t['quantity'] - t['allocated'] for t in types):
         fail(409, 'sold_out')
     items = [{'ticket_type_id': t['id'], 'quantity': units[t['id']], 'price_cents': t['price_cents']} for t in types]
-    response = inventory.new_order(conn, event, user['id'], items)
-    remember(conn, user['id'], 'order', key, fingerprint, response)
-    return response, 201
+    order = inventory.new_order(conn, event, user['id'], items)
+    remember(conn, user['id'], 'order', key, fingerprint, {'order_receipt_v1': order['id']})
+    # The reservation, issued tickets, and replay record are durable together.
+    # Release the event lock before loading and serializing a potentially large receipt.
+    conn.commit()
+    return creation_receipt(conn, order), 201
 
 
 @bp.post('/orders/<order_id>/pay')
@@ -125,19 +149,23 @@ def pay(order_id):
     card = body({'card_number'}, {'card_number'})['card_number']
     if card not in ('4242424242424242', '4000000000000002'):
         fail(400, 'invalid_card')
-    order = locked_order(conn, event, order_id)
-    if order['status'] != 'pending' or order['expires_at'] <= now(conn):
-        fail(409, 'invalid_order_state')
+    # Payment consumes a hold already counted in inventory. Different orders may
+    # settle together; the shared event lock still excludes refunds, expiry and cancellation.
+    conn.execute('SELECT id FROM events WHERE id=%s FOR SHARE', (event['id'],))
     if card == '4000000000000002':
+        pending = conn.execute("""SELECT id FROM orders WHERE id=%s AND status='pending'
+                                  AND expires_at>clock_timestamp() FOR UPDATE""", (order_id,)).fetchone()
+        if not pending:
+            fail(409, 'invalid_order_state')
         fail(402, 'payment_declined')
     updated = conn.execute("""UPDATE orders SET status='paid',card_last4=%s WHERE id=%s
                               AND status='pending' AND expires_at>clock_timestamp() RETURNING id""",
                            (card[-4:], order_id)).fetchone()
     if not updated:
         fail(409, 'invalid_order_state')
-    order.update(status='paid', card_last4=card[-4:])
-    tickets = inventory.issue_tickets(conn, event, order)
-    return {'order': inventory.order_json(order), 'tickets': tickets}
+    order = inventory.read_order(conn, order_id)
+    inventory.issue_tickets(conn, event, order)
+    return {'order': inventory.order_json(order), 'tickets': inventory.issued_ticket_receipt(conn, order_id)}
 
 
 @bp.post('/orders/<order_id>/cancel')

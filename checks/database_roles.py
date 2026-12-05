@@ -96,22 +96,33 @@ def create_legacy_sale(checkout, project, command):
             org = client.org(token)["id"]
             event = client.event(org, token)["id"]
             kind = client.ticket_type(org, event, token)["id"]
+            free = client.ticket_type(org, event, token, name="Complimentary", price_cents=0, quantity=4)["id"]
             client.publish(org, event, token)
-            order = client.expect(201, "POST", f"/api/events/{event}/orders",
-                                  {"items": [{"ticket_type_id": kind, "quantity": 1}]}, token,
-                                  {"Idempotency-Key": secrets.token_hex(16)})["order"]["id"]
+            path = f"/api/events/{event}/orders"
+            receipts = []
+            for ticket_type, quantity in ((kind, 1), (free, 4)):
+                body = {"items": [{"ticket_type_id": ticket_type, "quantity": quantity}]}
+                headers = {"Idempotency-Key": secrets.token_hex(16)}
+                original = client.expect(201, "POST", path, body, token, headers)
+                receipts.append((body, headers, original))
+            reserved, complimentary = [original for _, _, original in receipts]
+            order = reserved["order"]["id"]
             paid = client.expect(200, "POST", f"/api/orders/{order}/pay",
                                  {"card_number": "4242424242424242"}, token)
-            return token, org, order, paid, migration_history(command, compose)
+            client.expect(200, "POST", f"/api/orgs/{org}/events/{event}/check-in",
+                          {"code": complimentary["tickets"][0]["code"]}, token)
+            return token, org, order, paid, path, receipts, migration_history(command, compose)
         finally:
             command([*compose, "down"], check=True)
 
 
 def verify_upgraded_sale(client, fixture, command, compose):
-    token, org, order, paid, history = fixture
+    token, org, order, paid, path, receipts, history = fixture
     assert history and history <= migration_history(command, compose), "A legacy migration was lost or reapplied"
     saved = client.expect(200, "GET", f"/api/orders/{order}", token=token)
     assert saved == paid, "Paid order or ticket changed across the volume upgrade"
+    for body, headers, original in receipts:
+        assert client.expect(201, "POST", path, body, token, headers) == original, "Legacy order receipt changed"
     ledger = f"/api/orgs/{org}/ledger"
     assert client.expect(200, "GET", ledger, token=token)["summary"]["net_cents"] == 2500
     client.expect(201, "POST", f"/api/orgs/{org}/orders/{order}/refunds",

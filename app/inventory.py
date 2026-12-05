@@ -42,18 +42,29 @@ def read_order(conn, order_id):
     return conn.execute(ORDER_SELECT + ' WHERE o.id = %s', (order_id,)).fetchone()
 
 
-def issue_tickets(conn, event, order):
+def issued_ticket_receipt(conn, order_id):
+    """Return the tickets as issued, including after check-in or refund."""
     rows = conn.execute('''
-        INSERT INTO tickets (order_id, event_id, ticket_type_id, holder_email, holder_name, price_cents)
-        SELECT l.order_id, %s, l.ticket_type_id, u.email, u.name, l.price_cents
-        FROM order_lines l CROSS JOIN users u CROSS JOIN LATERAL generate_series(1, l.quantity)
-        WHERE l.order_id = %s AND u.id = %s RETURNING *
-    ''', (event['id'], order['id'], order['user_id'])).fetchall()
-    if order['total_cents']:
-        conn.execute('INSERT INTO ledger (org_id, order_id, type, amount_cents) VALUES (%s,%s,\'payment\',%s)',
-                     (event['org_id'], order['id'], order['total_cents']))
-    emit(conn, event['org_id'], 'order.paid', {'order': order_json(order)})
+        SELECT id, order_id, event_id, ticket_type_id, holder_email, holder_name, price_cents,
+               code, created_at, 'valid' AS status, NULL::timestamptz AS checked_in_at
+        FROM tickets WHERE order_id = %s ORDER BY created_at, id
+    ''', (order_id,))
     return [ticket_json(row) for row in rows]
+
+
+def issue_tickets(conn, event, order):
+    # These writes share one transaction. None needs a result from the preceding write.
+    with conn.pipeline():
+        conn.execute('''
+            INSERT INTO tickets (order_id, event_id, ticket_type_id, holder_email, holder_name, price_cents)
+            SELECT l.order_id, %s, l.ticket_type_id, u.email, u.name, l.price_cents
+            FROM order_lines l CROSS JOIN users u CROSS JOIN LATERAL generate_series(1, l.quantity)
+            WHERE l.order_id = %s AND u.id = %s
+        ''', (event['id'], order['id'], order['user_id']))
+        if order['total_cents']:
+            conn.execute("INSERT INTO ledger (org_id, order_id, type, amount_cents) VALUES (%s,%s,'payment',%s)",
+                         (event['org_id'], order['id'], order['total_cents']))
+        emit(conn, event['org_id'], 'order.paid', {'order': order_json(order)})
 
 
 def new_order(conn, event, user_id, items):
@@ -63,20 +74,26 @@ def new_order(conn, event, user_id, items):
     type_ids = [item['ticket_type_id'] for item in items]
     total = sum(q * price for q, price in zip(amounts, prices))
     row = conn.execute('''
-        INSERT INTO orders(user_id,event_id,total_cents,status,expires_at)
-        VALUES (%s,%s,%s,%s,CASE WHEN %s THEN clock_timestamp() + %s * interval '1 second' END)
-        RETURNING *
-    ''', (user_id, event['id'], total, 'pending' if total else 'paid',
+        WITH requested(type_id, quantity, price) AS (
+            SELECT * FROM unnest(%s::text[], %s::int[], %s::int[])
+        ), created AS (
+            INSERT INTO orders(user_id,event_id,total_cents,status,expires_at)
+            VALUES (%s,%s,%s,%s,CASE WHEN %s THEN clock_timestamp() + %s * interval '1 second' END)
+            RETURNING *
+        ), lines AS (
+            INSERT INTO order_lines(order_id,ticket_type_id,quantity,price_cents)
+            SELECT created.id, requested.* FROM created CROSS JOIN requested
+        ), reserved AS (
+            UPDATE ticket_types t SET allocated = t.allocated + r.quantity
+            FROM requested r WHERE t.id = r.type_id
+        )
+        SELECT * FROM created
+    ''', (type_ids, amounts, prices, user_id, event['id'], total, 'pending' if total else 'paid',
           bool(total), int(os.environ.get('ORDER_HOLD_SECONDS', '600')))).fetchone()
-    conn.execute('''INSERT INTO order_lines(order_id,ticket_type_id,quantity,price_cents)
-                    SELECT %s, x.* FROM unnest(%s::text[], %s::int[], %s::int[]) x''',
-                 (row['id'], type_ids, amounts, prices))
-    conn.execute('''UPDATE ticket_types t SET allocated = t.allocated + x.units
-                    FROM unnest(%s::text[], %s::int[]) AS x(id,units) WHERE t.id = x.id''',
-                 (type_ids, amounts))
     row['items'] = items
-    tickets = [] if total else issue_tickets(conn, event, row)
-    return {'order': order_json(row), 'tickets': tickets}
+    if not total:
+        issue_tickets(conn, event, row)
+    return order_json(row)
 
 
 def release_units(conn, event, released):
@@ -87,10 +104,10 @@ def release_units(conn, event, released):
                                  ORDER BY created_at, id LIMIT %s''', (type_id, units)).fetchall()
         for entry in queued:
             conn.execute('DELETE FROM waitlist WHERE id = %s', (entry['id'],))
-            result = new_order(conn, event, entry['user_id'], [
+            order = new_order(conn, event, entry['user_id'], [
                 {'ticket_type_id': type_id, 'quantity': 1, 'price_cents': tt['price_cents']},
             ])
-            emit(conn, event['org_id'], 'waitlist.promoted', {'order': result['order']})
+            emit(conn, event['org_id'], 'waitlist.promoted', {'order': order})
 
 
 def expire_event(conn, event):
