@@ -101,9 +101,9 @@ def create(org_id):
         _destination(values["url"], time.monotonic() + TIMEOUT)
     except InvalidDestination:
         fail(400, message="Invalid webhook destination.")
-    # Membership changes take this same lock. Recheck after DNS and keep the lock through commit.
+    # Imports can share this lock. Membership changes must wait until registration commits.
     conn = db()
-    lock_org(conn, org_id)
+    lock_org(conn, org_id, shared=True)
     owner(member(conn, org_id, auth(conn)["id"]))
     secret = secrets.token_urlsafe(32)
     hook = conn.execute(
