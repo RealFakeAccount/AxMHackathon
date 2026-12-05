@@ -50,7 +50,7 @@ PY
 
 ## Architecture
 
-Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process. The API and background worker share the same Python code and Dockerfile. The worker runs hold expiry and webhook delivery independently. The Dockerfile pins the Python 3.12.16 base by digest, installs Debian security updates, and checks the OpenSSL version against DSA-6682-1. Psycopg uses Debian’s libpq so database connections and webhook HTTPS use the same patched OpenSSL library. The build removes pip and its bundled installer after installing the application dependencies. The API and worker connect as `gatehouse_app` on the private Compose network. A one-shot migration service uses a private Unix socket shared with the database. It runs with a read-only filesystem and no network interface beyond loopback. It connects as `postgres` for role setup and legacy ownership transfer, closes that connection, and applies versioned SQL in a new session as `gatehouse_migrator`. The API and worker receive only the runtime credential.
+Flask and Gunicorn serve HTTP. Psycopg pools PostgreSQL connections per process. The API and background worker share the same Python code and Dockerfile. The worker runs hold expiry and webhook delivery independently. The Dockerfile pins the Python 3.12.16 base by digest, installs Debian security updates, and checks the OpenSSL version against DSA-6682-1. The build compiles Psycopg against Debian’s libpq, so it loads the same patched OpenSSL library that handles webhook HTTPS. The build removes pip and its bundled installer after installing the application dependencies. The API and worker connect as `gatehouse_app` on the private Compose network. A one-shot migration service uses a private Unix socket shared with the database. It runs with a read-only filesystem and no network interface beyond loopback. It connects as `postgres` for role setup and legacy ownership transfer, closes that connection, and applies versioned SQL in a new session as `gatehouse_migrator`. The API and worker receive only the runtime credential.
 
 To upgrade an existing Compose deployment, run `docker compose up -d --build --wait` from its original project directory. Compose reuses its existing data and credential volumes. Grants are applied to the existing tables, including the ledger and migration history.
 
@@ -90,21 +90,35 @@ Run `python3 -m checks.checkout_memory` to measure valid single-ticket and multi
 
 ### Recorded local run
 
-On December 5, 2026, `python3 -m checks.rehearse --upgrade` passed all 24 HTTP tests in 46.64 seconds on commit `b1bb04f`. Fresh-clone startup took 6.00 seconds with cached image layers and new database volumes.
+On December 5, 2026, `python3 -m checks.rehearse --upgrade` passed all 24 HTTP tests in 46.53 seconds on commit `6129661`. The separate webhook regression check verified that the organization lock survives through registration and that an owner demoted during destination validation receives 403. Fresh-clone startup took 5.83 seconds with cached image layers and new database volumes.
 
 The rehearsal verified the runtime grants on a fresh database and after upgrading a populated 16.13 volume to 16.16. The original session, paid order, ticket and migration timestamps survived. An owner issued a refund after the upgrade and the ledger balanced. Both runtime services connected over TCP as `gatehouse_app`. The test also verified persistence across a restart, state reset after volume removal, and webhook retry continuity across a worker restart.
 
+The running API and worker shared identical filesystem layers. Their Debian OpenSSL package was `3.5.10-1~deb13u1`, the fixed version for DSA-6682-1. Python and Debian libpq 17.12 loaded the same system TLS libraries. APT reported zero pending upgrades. OSV-Scanner 2.3.8 matched 91 advisory groups across 97 Debian packages and zero across 13 Python distributions. OSV listed no Debian 13 fixed version for those matches. Application reachability was outside this package scan. [Debian advisory](https://security-tracker.debian.org/tracker/DSA-6682-1)
+
 | Route | p95 with 50 concurrent clients |
 | --- | ---: |
-| Public event list | 22.4 ms |
-| Public event detail | 21.8 ms |
-| Order detail | 33.2 ms |
-| Organization orders | 38.2 ms |
-| Attendees | 35.5 ms |
-| Ledger | 37.2 ms |
-| Order creation, one event | 113.1 ms |
+| Public event list | 29.7 ms |
+| Public event detail | 28.5 ms |
+| Order detail | 37.9 ms |
+| Organization orders | 31.6 ms |
+| Attendees | 36.2 ms |
+| Ledger | 41.7 ms |
+| Order creation, one event | 110.9 ms |
 
-Each route had 200 timed requests on the seeded fixture. A separate burst of 50 orders across 50 events recorded a p95 of 44.5 ms. These measurements came from the local Docker Desktop environment.
+Each route had 200 timed requests on the seeded fixture. A separate burst of 50 orders across 50 events recorded a p95 of 47.9 ms. These measurements came from the local Docker Desktop environment.
+
+### Checkout memory on valid orders
+
+The December 5 diagnostic ran 36 bookings on one Gunicorn worker with one serving thread. Each size had three paid and three free bookings per measurement pass. The 100-ticket case used an organizer-configured per-type limit of 25.
+
+| Tickets per type | Largest request RSS increase | Peak traced Python allocations | Median free checkout | Free checkout response |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 4 KiB | 66.3 KiB | 4.17 ms | 843 B |
+| 10 Adult + 10 Youth | 12 KiB | 66.3 KiB | 5.91 ms | 9,824 B |
+| 25 each of 4 types | 56 KiB | 220.2 KiB | 8.64 ms | 47,440 B |
+
+The highest worker RSS observed during a measured request was 50.07 MiB. RSS growth depends on memory the worker can reuse. These serial measurements cover the API through response serialization. Database memory, socket writes and concurrent multi-type checkout require separate measurements.
 
 ## Configuration and limits
 
