@@ -5,7 +5,7 @@ import secrets
 from flask import Blueprint, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from .common import auth, body, fail, member, no_body, owner, page, text_value, token_digest
+from .common import auth, body, fail, lock_org, member, no_body, owner, page, text_value, token_digest
 from .db import db
 
 
@@ -57,6 +57,8 @@ def login():
     email = email_value(data["email"])
     password = text_value(data["password"], 1024, empty=True)
     conn = db()
+    # The contract counts failures per normalized email. Hashes for different
+    # addresses and registrations can run concurrently.
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 18721))", (email,))
     conn.execute("""DELETE FROM login_failures WHERE email=%s
                     AND created_at <= clock_timestamp() - interval '60 seconds'""", (email,))
@@ -137,10 +139,6 @@ def validate_role(value):
     if value not in ("owner", "staff"):
         fail(400)
     return value
-
-
-def lock_org(conn, org_id):
-    conn.execute("SELECT id FROM orgs WHERE id=%s FOR UPDATE", (org_id,)).fetchone()
 
 
 @bp.post("/orgs/<org_id>/members")

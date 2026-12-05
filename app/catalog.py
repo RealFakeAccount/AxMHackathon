@@ -4,8 +4,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Blueprint, request
 
-from .common import (EVENT_FIELDS, auth, body, fail, member, no_body, org_event,
-                     page, text_value, utc)
+from .common import (EVENT_FIELDS, auth, body, fail, member, member_for_write,
+                     no_body, org_event, page, text_value, utc)
 from .db import db
 
 
@@ -131,15 +131,17 @@ def detail(conn, event, public=False):
 
 
 def authorize_org(conn, org_id):
-    user = auth(conn)
-    return member(conn, org_id, user["id"])
+    user_id = auth(conn)["id"]
+    member(conn, org_id, user_id)
+    return user_id
 
 
 @bp.post("/orgs/<org_id>/events")
 def create_event(org_id):
     conn = db()
-    authorize_org(conn, org_id)
+    user_id = authorize_org(conn, org_id)
     values = event_values(body(EVENT_INPUTS, EVENT_INPUTS))
+    member_for_write(conn, org_id, user_id)
     row = conn.execute(f"""INSERT INTO events(org_id,title,description,timezone,starts_at_local,
                           ends_at_local,starts_at,ends_at,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'draft')
                           RETURNING {EVENT_FIELDS}""", (org_id, *values)).fetchone()
@@ -163,9 +165,10 @@ def get_event(org_id, event_id):
 @bp.patch("/orgs/<org_id>/events/<event_id>")
 def patch_event(org_id, event_id):
     conn = db()
-    authorize_org(conn, org_id)
+    user_id = authorize_org(conn, org_id)
     org_event(conn, org_id, event_id)
     changes = body(EVENT_INPUTS)
+    member_for_write(conn, org_id, user_id)
     event = org_event(conn, org_id, event_id, lock=True)
     values = event_values({**event, **changes})
     require_active(event)
@@ -178,9 +181,10 @@ def patch_event(org_id, event_id):
 @bp.post("/orgs/<org_id>/events/<event_id>/publish")
 def publish(org_id, event_id):
     conn = db()
-    authorize_org(conn, org_id)
+    user_id = authorize_org(conn, org_id)
     org_event(conn, org_id, event_id)
     no_body()
+    member_for_write(conn, org_id, user_id)
     event = org_event(conn, org_id, event_id, lock=True)
     require_active(event)
     if event["status"] == "published":
@@ -195,9 +199,10 @@ def publish(org_id, event_id):
 @bp.post("/orgs/<org_id>/events/<event_id>/ticket-types")
 def create_type(org_id, event_id):
     conn = db()
-    authorize_org(conn, org_id)
+    user_id = authorize_org(conn, org_id)
     org_event(conn, org_id, event_id)
     values = type_values(body(TYPE_INPUTS, {"name","price_cents","quantity"}))
+    member_for_write(conn, org_id, user_id)
     event = org_event(conn, org_id, event_id, lock=True)
     require_active(event)
     row = conn.execute(f"""INSERT INTO ticket_types(event_id,name,price_cents,quantity,max_per_order,
@@ -209,13 +214,14 @@ def create_type(org_id, event_id):
 @bp.patch("/orgs/<org_id>/events/<event_id>/ticket-types/<type_id>")
 def patch_type(org_id, event_id, type_id):
     conn = db()
-    authorize_org(conn, org_id)
+    user_id = authorize_org(conn, org_id)
     visible = conn.execute("""SELECT 1 FROM ticket_types t JOIN events e ON e.id=t.event_id
                               WHERE t.id=%s AND e.id=%s AND e.org_id=%s""",
                            (type_id, event_id, org_id)).fetchone()
     if not visible:
         fail(404)
     changes = body(TYPE_INPUTS)
+    member_for_write(conn, org_id, user_id)
     event = org_event(conn, org_id, event_id, lock=True)
     current = conn.execute(f"SELECT {TYPE_FIELDS} FROM ticket_types WHERE id=%s AND event_id=%s",
                            (type_id, event_id)).fetchone()

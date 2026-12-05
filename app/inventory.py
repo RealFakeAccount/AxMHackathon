@@ -43,7 +43,7 @@ def read_order(conn, order_id):
 
 
 def issued_ticket_rows(conn, order_id):
-    """Buffer the original ticket fields in a client-side cursor before commit."""
+    """Buffer the original ticket fields before commit, one row per issued unit across all types."""
     return conn.execute('''
         SELECT id, order_id, event_id, ticket_type_id, holder_email, holder_name, price_cents,
                code, created_at, 'valid' AS status, NULL::timestamptz AS checked_in_at

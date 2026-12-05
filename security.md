@@ -16,6 +16,7 @@ The Gatehouse evidence below comes from two local code reviews at `89e84d0` and 
 | --- | --- |
 | The initial deployment used PostgreSQL 16.13, and the API’s database role owned tables, including the ledger. | The database now runs 16.16 with a separate schema owner. The runtime role can read and append ledger entries. Only the database and migration job mount the privileged Unix socket. The upgrade check preserved an existing paid order, issued a refund, and reconciled the ledger on PostgreSQL 16.16. [Runtime grants](db/003_runtime_permissions.sql) · [Database-role checks](checks/database_roles.py) |
 | An owner could lose their role while a webhook destination was being validated. | Registration now rechecks ownership after validation, under the same organization lock used for membership changes. The regression confirms that a demoted owner receives `403` and the subscription count stays unchanged. [Registration code](app/webhooks.py) · [Regression check](checks/webhook_authorization.py) |
+| A membership change could commit between a permission check and a catalog edit, publication, refund, or webhook deletion. | Each write now takes a shared organization lock, reads the caller’s current role, and holds the lock through commit. Membership changes take a conflicting lock. The regression checks both orderings, including cover replacement and the refunds issued on event cancellation. [Authorization check](app/common.py) · [Regression tests](checks/privileged_writes.py) |
 | The application image shipped an older interpreter, vulnerable OpenSSL packages, and pip. | The runtime now uses CPython 3.12.16 and system libpq 17.12. Psycopg links to the patched system TLS library. The build removes pip and its bundled installer, and checks the Debian OpenSSL package version. The rehearsal verifies the installed versions and driver in both API and worker. [Dockerfile](Dockerfile) · [Debian advisory](https://security-tracker.debian.org/tracker/DSA-6682-1) |
 
 ## Controls in the application
@@ -27,7 +28,15 @@ The Gatehouse evidence below comes from two local code reviews at `89e84d0` and 
 | Webhook delivery | Gatehouse checks resolved destinations at registration and delivery, connects to a checked address, and treats redirects as failures. It signs the exact payload and omits ticket codes. Operators can exempt specific hosts via `WEBHOOK_ALLOWED_HOSTS`, which defaults to empty. | [Delivery code](app/webhooks.py) · [Delivery checks](checks/test_operations.py) |
 | Attendee data, uploads and logs | Import size and row limits bound CSV processing. Exports escape formula-like fields. The cover route checks image contents and event visibility. The rehearsal checks service logs for the synthetic password, token and mock card values used by the fixture. | [Attendee routes](app/attendees.py) · [Operations checks](checks/test_operations.py) · [Log checks](checks/rehearse.py) |
 
+## Capacity covered by tests
+
+The checkout benchmark exercises 50 concurrent buyers with up to 100 tickets per order. Receipt size and ticket-table work still grow with the number of tickets. Sustained traffic and larger baskets remain unmeasured. [Checkout measurements](docs/benchmarks/checkout-concurrency.md)
+
+Webhook tests cover signatures, retries and worker restart. All organizations share one delivery thread, so a slow destination can delay other tenants. Login tests cover the per-email failure window. Cross-tenant delivery latency, sustained registration or login traffic across many emails, and slow HTTP request bodies remain unmeasured. Compose binds the API to loopback by default. [Delivery tests](checks/test_operations.py) · [Login tests](checks/test_identity_catalog.py) · [Deployment](docker-compose.yml)
+
 ## Dependency evidence
+
+The wheel builder resolves isolated build tools online. The seven-day inventory covers the pinned application packages and the shipped images. Build-tool versions can change between builds. [Wheel build](Dockerfile)
 
 OSV-Scanner 2.3.8 checked all reported advisories, including ones the distribution marks unimportant. The API, worker, and migration images share all ten filesystem layers. Counts below are distinct OSV advisory groups within each scan. One group can include several CVEs. Package matching alone cannot establish application reachability.
 

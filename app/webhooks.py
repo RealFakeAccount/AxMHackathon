@@ -16,9 +16,8 @@ from urllib.parse import quote, urlsplit
 
 from flask import Blueprint
 
-from .common import auth, body, fail, member, no_body, owner, page, uid, utc
+from .common import auth, body, fail, lock_org, member, member_for_write, no_body, owner, page, uid, utc
 from .db import connection, db
-from .identity import lock_org
 
 bp = Blueprint("webhooks", __name__)
 EVENTS = {"order.paid", "order.refunded", "ticket.checked_in", "waitlist.promoted", "event.cancelled"}
@@ -124,18 +123,22 @@ def list_hooks(org_id):
 
 
 def _own_hook(conn, org_id, hook_id):
-    role = member(conn, org_id, auth(conn)["id"])
+    user_id = auth(conn)["id"]
+    role = member(conn, org_id, user_id)
     if not conn.execute("SELECT 1 FROM webhooks WHERE id=%s AND org_id=%s", (hook_id, org_id)).fetchone():
         fail(404, "not_found")
     owner(role)
+    return user_id
 
 
 @bp.delete("/orgs/<org_id>/webhooks/<hook_id>")
 def delete(org_id, hook_id):
     conn = db()
-    _own_hook(conn, org_id, hook_id)
+    user_id = _own_hook(conn, org_id, hook_id)
     no_body()
-    conn.execute("DELETE FROM webhooks WHERE org_id=%s AND id=%s", (org_id, hook_id))
+    owner(member_for_write(conn, org_id, user_id))
+    if not conn.execute("DELETE FROM webhooks WHERE org_id=%s AND id=%s", (org_id, hook_id)).rowcount:
+        fail(404, "not_found")
     return "", 204
 
 

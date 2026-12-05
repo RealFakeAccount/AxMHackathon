@@ -7,7 +7,7 @@ from flask import Blueprint, request
 from psycopg.types.json import Jsonb
 
 from . import inventory
-from .common import auth, body, fail, member, no_body, org_event, owner, page
+from .common import auth, body, fail, member, member_for_write, no_body, org_event, owner, page
 from .db import db
 
 bp = Blueprint('commerce', __name__)
@@ -235,8 +235,8 @@ def refund(org_id, order_id):
     if len(set(ids)) != len(ids):
         fail(400, message='A ticket can only be listed once per refund.')
     ids = sorted(ids)
+    owner(member_for_write(conn, org_id, user['id']))
     order = locked_order(conn, event, order_id)
-    owner(member(conn, org_id, user['id']))
     tickets = conn.execute('SELECT * FROM tickets WHERE order_id=%s AND id=ANY(%s)', (order_id, ids)).fetchall()
     if len(tickets) != len(ids):
         fail(400, message='One or more tickets do not belong to this order.')
@@ -281,8 +281,8 @@ def cancel_event(org_id, event_id):
     org_event(conn, org_id, event_id)
     owner(role)
     no_body()
+    owner(member_for_write(conn, org_id, user['id']))
     event = org_event(conn, org_id, event_id, lock=True)
-    owner(member(conn, org_id, user['id']))
     if event['status'] == 'cancelled':
         fail(409, 'event_cancelled')
     return {'event': event_view(inventory.cancel_event(conn, event))}

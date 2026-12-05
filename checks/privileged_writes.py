@@ -1,0 +1,234 @@
+"""Check authorization at commit on the disposable rehearsal database."""
+import secrets
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from unittest.mock import patch
+
+from flask import after_this_request
+from PIL import Image
+from psycopg.errors import LockNotAvailable
+
+from app import attendees, catalog, commerce, create_app, webhooks
+from app.common import lock_org, member, member_for_write
+from app.db import connection
+
+
+EVENT = {"title": "Concert", "description": "", "timezone": "UTC",
+         "starts_at_local": "2099-01-01T12:00:00", "ends_at_local": "2099-01-01T13:00:00"}
+TICKET = {"name": "Standard", "quantity": 2, "price_cents": 100}
+
+
+class PrivilegedWrites(unittest.TestCase):
+    def setUp(self):
+        self.app = create_app()
+        self.app.testing = True
+        self.client = self.app.test_client()
+        self.admin = {}
+        for name in ("Admin", "Operator"):
+            user = self.call("POST", "/api/auth/register", 201, {
+                "name": name, "email": secrets.token_hex(12) + "@example.test",
+                "password": secrets.token_urlsafe(24),
+            })
+            headers = {"Authorization": "Bearer " + user["token"]}
+            if name == "Admin":
+                self.admin = headers
+            else:
+                self.actor = headers
+                self.user = user["user"]
+        self.org_id = self.call("POST", "/api/orgs", 201, {"name": "Venue", "slug": secrets.token_hex(8)})["org"]["id"]
+        self.org = "/api/orgs/" + self.org_id
+        self.events = self.org + "/events"
+        event = self.call("POST", self.events, 201, EVENT)["event"]["id"]
+        self.event = self.events + "/" + event
+        self.public = "/api/events/" + event
+        self.types = self.event + "/ticket-types"
+        self.kind = self.call("POST", self.types, 201, TICKET)["ticket_type"]["id"]
+        self.members = self.org + "/members"
+        self.member = self.members + "/" + self.user["id"]
+
+    def call(self, method, path, status, data=None, headers=None):
+        # A role change made inside a request must use its own connection and commit.
+        payload = {"data": {"file": (BytesIO(data), "cover.png")}} if isinstance(data, bytes) else {"json": data}
+        with self.app.app_context():
+            reply = self.client.open(path, method=method, headers=headers or self.admin, **payload)
+            self.assertEqual(reply.status_code, status, reply.get_json(silent=True))
+            return reply.get_json(silent=True)
+
+    def add(self, role):
+        self.call("POST", self.members, 201, {"email": self.user["email"], "role": role})
+
+    def role(self, role):
+        self.call("PATCH", self.member, 200, {"role": role})
+
+    def remove(self):
+        self.call("DELETE", self.member, 204)
+
+    def write(self, module, method, path, status, data=None, *, before=None, key=None, parser=None):
+        """Place a membership change at the validation boundary, or inspect the successful write lock."""
+        parser = parser or ("no_body" if data is None else "body")
+        read = getattr(module, parser)
+
+        def checked_input(*args):
+            values = read(*args)
+            if before:
+                before()
+            if status < 400:
+                @after_this_request
+                def check_lock(response):
+                    # Other authorized writers can share it; role changes must wait through commit.
+                    with connection() as observer:
+                        observer.execute("SELECT id FROM orgs WHERE id=%s FOR SHARE NOWAIT", (self.org_id,))
+                    with self.assertRaises(LockNotAvailable), connection() as observer:
+                        observer.execute("SELECT id FROM orgs WHERE id=%s FOR NO KEY UPDATE NOWAIT", (self.org_id,))
+                    return response
+            return values
+
+        headers = dict(self.actor)
+        if key:
+            headers["Idempotency-Key"] = key
+        with patch.object(module, parser, side_effect=checked_input) as validated:
+            result = self.call(method, path, status, data, headers)
+        validated.assert_called_once()
+        return result
+
+    def catalog_state(self):
+        events = self.call("GET", self.events, 200)["items"]
+        return [self.call("GET", self.events + "/" + e["id"], 200) for e in events]
+
+    def test_waiting_write_guard_sees_committed_demotion(self):
+        self.add("owner")
+        membership = (self.org_id, self.user["id"])
+        with connection() as reader, ThreadPoolExecutor(max_workers=1) as pool:
+            with connection() as changer:
+                lock_org(changer, self.org_id)
+                changer.execute("UPDATE memberships SET role='staff' WHERE org_id=%s AND user_id=%s", membership)
+                self.assertEqual(member(reader, *membership), "owner")
+                reader_pid = reader.info.backend_pid
+                role = pool.submit(member_for_write, reader, *membership)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    row = changer.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s)) AS blocking",
+                                          (reader_pid,)).fetchone()
+                    if row["blocking"]:
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail("The role change did not block the write guard")
+            self.assertEqual(role.result(timeout=5), "staff")
+
+    def test_catalog_writes_follow_current_membership(self):
+        for method, path, body, success in (
+            ("POST", self.events, dict(EVENT, title="Second concert"), 201),
+            ("PATCH", self.event, {"title": "Evening concert"}, 200),
+            ("POST", self.types, dict(TICKET, name="Youth"), 201),
+            ("PATCH", self.types + "/" + self.kind, {"price_cents": 125, "quantity": 3}, 200),
+            ("POST", self.event + "/publish", None, 200),
+        ):
+            with self.subTest(method=method, path=path):
+                original = self.catalog_state()
+                self.add("staff")
+                self.write(catalog, method, path, 404, body, before=self.remove)
+                self.assertEqual(self.catalog_state(), original)
+                self.add("owner")
+                self.write(catalog, method, path, success, body, before=lambda: self.role("staff"))
+                self.remove()
+                self.assertNotEqual(self.catalog_state(), original)
+
+    def test_cover_replacement_follows_current_membership(self):
+        def png(color):
+            out = BytesIO()
+            Image.new("RGB", (1, 1), color).save(out, format="PNG")
+            return out.getvalue()
+
+        self.call("POST", self.event + "/publish", 200)
+        original, replacement = png("blue"), png("orange")
+        path = self.event + "/cover"
+        self.call("PUT", path, 200, original)
+        self.add("staff")
+        self.write(attendees, "PUT", path, 404, replacement, parser="_media_type", before=self.remove)
+        self.assertEqual(self.client.get(self.public + "/cover").data, original)
+        self.add("staff")
+        self.write(attendees, "PUT", path, 200, replacement, parser="_media_type")
+        self.remove()
+        self.assertEqual(self.client.get(self.public + "/cover").data, replacement)
+
+    def paid_order(self):
+        self.call("POST", self.event + "/publish", 200)
+        order = self.call("POST", self.public + "/orders", 201, {
+            "items": [{"ticket_type_id": self.kind, "quantity": 1}],
+        }, dict(self.admin, **{"Idempotency-Key": secrets.token_hex(12)}))["order"]["id"]
+        detail = "/api/orders/" + order
+        return self.call("POST", detail + "/pay", 200, {"card_number": "4242424242424242"})
+
+    def test_refund_follows_current_owner_role(self):
+        paid = self.paid_order()
+        order = paid["order"]["id"]
+        detail = "/api/orders/" + order
+        body = {"ticket_ids": [paid["tickets"][0]["id"]]}
+        path = self.org + "/orders/" + order + "/refunds"
+        ledger = self.org + "/ledger"
+        ledger_before = self.call("GET", ledger, 200)
+        key = secrets.token_hex(12)
+        self.add("owner")
+        self.write(commerce, "POST", path, 403, body, before=lambda: self.role("staff"), key=key)
+        self.assertEqual(self.call("GET", detail, 200), paid)
+        self.assertEqual(self.call("GET", ledger, 200), ledger_before)
+        with connection() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM idempotency WHERE user_id=%s AND operation='refund' AND key=%s",
+                                           (self.user["id"], key)).fetchone())
+        self.role("owner")
+        self.write(commerce, "POST", path, 201, body, key=key)
+        self.role("staff")
+        self.assertEqual(self.call("GET", detail, 200)["tickets"][0]["status"], "void")
+        self.assertEqual(self.call("GET", ledger, 200)["summary"]["refunded_cents"], 100)
+        self.call("POST", path, 403, body, dict(self.actor, **{"Idempotency-Key": key}))
+
+    def test_event_cancellation_follows_current_owner_role(self):
+        paid = self.paid_order()
+        detail = "/api/orders/" + paid["order"]["id"]
+        lifecycle = self.event + "/cancel"
+        ledger = self.org + "/ledger"
+        original = self.call("GET", ledger, 200)
+        self.add("owner")
+        self.write(commerce, "POST", lifecycle, 403, before=lambda: self.role("staff"))
+        self.assertEqual(self.call("GET", self.public, 200)["event"]["status"], "published")
+        self.assertEqual(self.call("GET", ledger, 200), original)
+        self.assertEqual(self.call("GET", detail, 200), paid)
+        self.role("owner")
+        self.write(commerce, "POST", lifecycle, 200)
+        self.role("staff")
+        self.assertEqual(self.call("GET", self.event, 200)["event"]["status"], "cancelled")
+        self.assertEqual(self.call("GET", ledger, 200)["summary"]["refunded_cents"], 100)
+        self.assertEqual(self.call("GET", detail, 200)["tickets"][0]["status"], "void")
+
+    def test_webhook_deletion_follows_current_owner_role(self):
+        hooks = self.org + "/webhooks"
+        with patch.object(webhooks, "_destination"):
+            hook = self.call("POST", hooks, 201, {"url": "https://example.test", "events": ["event.cancelled"]})["webhook"]
+        hook_id = hook["id"]
+        with connection() as conn:
+            conn.execute("""INSERT INTO webhook_jobs(webhook_id,event_id,payload,attempts,next_attempt_at)
+                            VALUES (%s,'fixture',%s,1,'2099-01-01')""", (hook_id, b"{}"))
+            conn.execute("""INSERT INTO webhook_attempts(webhook_id,event_id,attempt,status_code)
+                            VALUES (%s,'fixture',1,503)""", (hook_id,))
+
+        def counts():
+            with connection() as conn:
+                return conn.execute("""SELECT (SELECT count(*) FROM webhooks WHERE id=%s) AS hooks,
+                                       (SELECT count(*) FROM webhook_jobs WHERE webhook_id=%s) AS jobs,
+                                       (SELECT count(*) FROM webhook_attempts WHERE webhook_id=%s) AS attempts""",
+                                    (hook_id, hook_id, hook_id)).fetchone()
+
+        self.add("owner")
+        self.write(webhooks, "DELETE", hooks + "/" + hook_id, 403, before=lambda: self.role("staff"))
+        self.assertEqual(counts(), {"hooks": 1, "jobs": 1, "attempts": 1})
+        self.role("owner")
+        self.write(webhooks, "DELETE", hooks + "/" + hook_id, 204)
+        self.role("staff")
+        self.assertEqual(counts(), {"hooks": 0, "jobs": 0, "attempts": 0})
+
+
+if __name__ == "__main__":
+    unittest.main()

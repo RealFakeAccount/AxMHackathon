@@ -140,6 +140,20 @@ def member(conn, org_id, user_id):
     return row["role"]
 
 
+def lock_org(conn, org_id, *, shared=False):
+    # Membership changes need to exclude role-guarded writes, while foreign-key
+    # checks on the organization can proceed in either mode.
+    mode = "FOR SHARE" if shared else "FOR NO KEY UPDATE"
+    conn.execute(f"SELECT id FROM orgs WHERE id=%s {mode}", (org_id,)).fetchone()
+
+
+def member_for_write(conn, org_id, user_id):
+    # Take this lock before event or order locks. A separate READ COMMITTED
+    # statement sees a revocation that committed while this request was waiting.
+    lock_org(conn, org_id, shared=True)
+    return member(conn, org_id, user_id)
+
+
 def owner(role):
     if role != "owner":
         fail(403)

@@ -12,6 +12,7 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install gcc libc6-dev libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /build/requirements.txt
+# The pins cover runtime packages. pip resolves source packages' isolated build tools here.
 RUN python -m pip wheel --no-cache-dir --wheel-dir=/wheels -r /build/requirements.txt
 
 FROM base
@@ -27,4 +28,5 @@ RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
 COPY app ./app
 COPY db/*.sql ./db/
 USER 10001:10001
+# The gthread timeout monitors worker health. Slow request bodies can still occupy a thread.
 CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--no-control-socket", "--worker-class", "gthread", "--workers", "4", "--threads", "12", "--timeout", "45", "app:create_app()"]

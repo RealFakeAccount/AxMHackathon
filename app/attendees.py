@@ -9,7 +9,7 @@ from collections import Counter
 from flask import Blueprint, Response, request
 from PIL import Image, UnidentifiedImageError
 
-from .common import APIError, auth, body, fail, member, org_event, page, utc
+from .common import APIError, auth, body, fail, member, member_for_write, org_event, page, utc
 from .db import connection, db
 from .identity import email_value
 from . import webhooks
@@ -22,7 +22,11 @@ csv.field_size_limit(CSV_BYTES)
 
 
 def _staff_event(conn, org_id, event_id, *, lock=False):
-    member(conn, org_id, auth(conn)["id"])
+    user_id = auth(conn)["id"]
+    if lock:
+        member_for_write(conn, org_id, user_id)
+    else:
+        member(conn, org_id, user_id)
     return org_event(conn, org_id, event_id, lock=lock)
 
 
