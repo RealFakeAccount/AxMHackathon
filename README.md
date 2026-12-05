@@ -17,7 +17,13 @@ curl -fsS http://localhost:8080/api/health
 # {"status":"ok"}
 ```
 
-Compose builds the Python services, initializes PostgreSQL 16.16 and starts the API after the migration service exits successfully. A multi-architecture image digest pins the tested database build. Named volumes retain data and the generated application credential across restarts. On a disposable instance, `docker compose down -v` removes project volumes and the next startup creates an empty database.
+Compose pulls the public Gatehouse runtime from GHCR and PostgreSQL 16.16 from Docker Hub. Both images are pinned by digest and support Linux AMD64 and ARM64. The API, worker and migration service use the same runtime. The API starts after migrations succeed. Named volumes retain data and the generated application credential across restarts. On a disposable instance, `docker compose down -v` removes project volumes and the next startup creates an empty database.
+
+To run changes to application code or migrations from your own checkout, use the local build override.
+
+```sh
+docker compose -f docker-compose.yml -f compose.build.yml up --build
+```
 
 ## A complete sale
 
@@ -73,10 +79,10 @@ Compose starts four services. PostgreSQL stores the event catalog, holds, ticket
 | Delivery and background work | [Webhook code](app/webhooks.py) queues, signs and records deliveries. The [worker](app/worker.py) runs the delivery and expiry loops. |
 | Database | The [migration runner](app/migrate.py) applies numbered [SQL migrations](db/). The API and worker use a separate runtime database role. |
 
-To upgrade an existing release, run these commands from the original Compose project directory. Build while the old services are serving, then stop the old API and worker before migrating. Both processes must understand team permissions, seat reservations, pricing and ticket-code rotation before traffic resumes.
+To upgrade an existing release, run these commands from the original Compose project directory. Pull the pinned images while the old services are serving, then stop the old API and worker before migrating. Both processes must understand team permissions, seat reservations, pricing and ticket-code rotation before traffic resumes.
 
 ```sh
-docker compose build
+docker compose pull
 docker compose stop api worker
 docker compose up -d --wait
 ```
@@ -92,6 +98,8 @@ python3 -m checks.rehearse
 ```
 
 It clones the current commit locally and assigns a private Compose project and ephemeral host ports. It checks startup, restart and volume reset, verifies database privileges and the installed OpenSSL package on both runtime services, and tests webhook registration across an owner demotion. It then runs the HTTP suite with short holds and a synthetic webhook receiver and benchmarks the seven scored routes. Cleanup removes the rehearsal’s project and volumes.
+
+The rehearsal and checkout benchmarks exercise the image pinned in Compose. The rehearsal checks that the packaged application files, migrations and pinned Python dependencies match the checkout. To publish a runtime update, push a new `runtime-v*` Git tag, then copy the image index digest from the publisher’s job summary into the Compose file. Test the updated pin before promoting it to `main`.
 
 To also rehearse an in-place upgrade, run `python3 -m checks.rehearse --upgrade` from a clone with the original release in its Git history. It creates a paid ticket on a disposable 16.13 instance, upgrades that volume to 16.16, verifies the session, ticket and migration history, and issues a refund using the restricted runtime role.
 

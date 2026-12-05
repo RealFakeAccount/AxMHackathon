@@ -1,5 +1,6 @@
 """Judge a committed checkout with fresh, private Compose volumes and ephemeral ports."""
 import argparse
+import hashlib
 import os
 import secrets
 import subprocess
@@ -57,6 +58,14 @@ def rehearse(repo, checkout, *, upgrade=False):
         print(f"Fresh clone startup {elapsed:.2f} s", flush=True)
         if elapsed >= 60:
             raise AssertionError("Startup exceeded 60 s")
+        # A release pin can otherwise leave the suite green against stale application code.
+        release_files = [checkout / "requirements.txt", *checkout.glob("app/**/*.py"), *checkout.glob("db/*.sql")]
+        expected = {str(p.relative_to(checkout)): hashlib.sha256(p.read_bytes()).hexdigest() for p in release_files}
+        files = command([*base, "exec", "-T", "api", "sh", "-ec",
+                         "find app -name '*.py' -exec sha256sum {} + && sha256sum db/*.sql requirements.txt"],
+                        capture=True).stdout.splitlines()
+        actual = {name: digest for digest, name in (line.split(maxsplit=1) for line in files)}
+        assert actual == expected, "The runtime image does not match this checkout. Publish and pin its current source."
         verify_runtime(command, base)
         for service in ("api", "worker"):
             package = command([*base, "exec", "-T", service, "dpkg-query", "-W", "-f=${Version}", "libssl3t64"],
@@ -83,7 +92,7 @@ def rehearse(repo, checkout, *, upgrade=False):
         fixture = create_legacy_sale(checkout, project, command) if upgrade else None
         env.update(ORDER_HOLD_SECONDS="8", GATEHOUSE_TEST_RECEIVER="1", GATEHOUSE_SHORT_HOLD_TEST="1",
                    GATEHOUSE_RESTART_TEST_PROJECT=project)
-        command([*overlay, "up", "-d", "--build", "--wait"])
+        command([*overlay, "up", "-d", "--wait"])
         client = ready()
         verify_runtime(command, overlay)
         if fixture is not None:

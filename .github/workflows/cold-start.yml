@@ -1,0 +1,49 @@
+name: Native cold startup
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [release/ghcr-prebuilt]
+    paths:
+      - docker-compose.yml
+      - checks/cold_start.py
+      - .github/workflows/cold-start.yml
+
+permissions:
+  contents: read
+
+jobs:
+  cold-start:
+    name: Cold startup on ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Start an empty Docker daemon
+        run: |
+          docker run --detach --privileged --name cold-daemon \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/repo,readonly" --workdir /repo \
+            docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 \
+            dockerd --host=unix:///var/run/docker.sock
+          timeout 60 sh -c 'until docker exec cold-daemon docker info >/dev/null 2>&1; do sleep 1; done'
+          docker exec cold-daemon apk add --no-cache python3
+      - name: Time public pulls and startup, then exercise checkout
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          docker exec -e DOCKER_CONFIG=/tmp/anonymous-docker -e PYTHONDONTWRITEBYTECODE=1 \
+            cold-daemon python3 -m checks.cold_start "$TARGET_ARCH" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Remove the disposable daemon and its volumes
+        if: always()
+        run: docker rm --force --volumes cold-daemon

@@ -142,7 +142,7 @@ def run():
             return subprocess.run(compose + args, cwd=root, env=env, check=check, text=True, timeout=180)
 
         try:
-            cmd(["up", "-d", "--build", "--wait", "api"])
+            cmd(["up", "-d", "--wait", "api"])
             port = subprocess.check_output(compose + ["port", "api", "8080"], cwd=root, env=env,
                                            text=True, timeout=10).strip().rsplit(":", 1)[-1]
             cmd(["exec", "-T", "api", "python", "-c", "import ssl, sys; print(sys.version.split()[0], ssl.OPENSSL_VERSION)"])

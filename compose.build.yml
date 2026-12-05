@@ -1,0 +1,10 @@
+# Run with -f docker-compose.yml -f compose.build.yml up --build when editing the runtime.
+x-source: &source
+  image: ${COMPOSE_PROJECT_NAME:-gatehouse}-runtime:dev
+  build: .
+  pull_policy: build
+
+services:
+  api: *source
+  worker: *source
+  migrate: *source

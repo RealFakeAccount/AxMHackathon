@@ -1,7 +1,8 @@
 # Upgrade the API and worker together. Pre-Teams images read current tables
 # using org-wide permissions, including when choosing webhook recipients.
+x-runtime-image: &runtime-image ghcr.io/realfakeaccount/axmhackathon:runtime-v1.0.0@sha256:7e52ae274803d0d769bf872a3328a70d46d05fa6650be117e4112ee87e0e95e1
 x-api: &api
-  build: .
+  image: *runtime-image
   environment:
     PGHOST: db
     PGDATABASE: gatehouse
@@ -32,7 +33,7 @@ services:
       timeout: 2s
       retries: 40
   migrate:
-    build: .
+    image: *runtime-image
     command: ["python", "-m", "app.migrate"]
     network_mode: none
     read_only: true

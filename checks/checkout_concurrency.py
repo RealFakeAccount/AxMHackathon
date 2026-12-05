@@ -67,7 +67,7 @@ def run(*, near_sellout=False):
                        "-v", "ON_ERROR_STOP=1", *variables, stdin=query)
 
     try:
-        command("up", "-d", "--build", "--wait")
+        command("up", "-d", "--wait")
         client = Client(api_url())
         buyers = [client.user("Group buyer") for _ in range(CLIENTS)]
 
