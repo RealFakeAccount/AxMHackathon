@@ -13,7 +13,7 @@ from psycopg.errors import LockNotAvailable
 
 from app import attendees, catalog, commerce, create_app, teams, webhooks
 from app.common import lock_org, member
-from app.team_access import access
+from app.team_access import access_for_write
 from app.db import connection, db
 
 
@@ -106,11 +106,12 @@ class PrivilegedWrites(unittest.TestCase):
         app.before_request(lambda: pids.put(db().info.backend_pid))
         return app.test_client(), pids
 
-    def wait_for_blocked_request(self, blocker, pid):
+    def wait_for_blocked_request(self, observer, pid, *, blocked_by=None):
+        blocker_pid = blocked_by if blocked_by is not None else observer.info.backend_pid
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            if blocker.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s)) AS waiting",
-                               (pid,)).fetchone()["waiting"]:
+            if observer.execute("SELECT %s = ANY(pg_blocking_pids(%s)) AS waiting",
+                                (blocker_pid, pid)).fetchone()["waiting"]:
                 return
             time.sleep(0.01)
         self.fail("Expected the pending request to wait for the current transaction")
@@ -119,12 +120,16 @@ class PrivilegedWrites(unittest.TestCase):
         self.add("owner")
         membership = (self.org_id, self.user["id"])
         with connection() as reader, ThreadPoolExecutor(max_workers=1) as pool:
+            def read_scope():
+                with self.app.test_request_context(headers=self.actor):
+                    return access_for_write(reader, self.org_id)
+
             with connection() as changer:
                 lock_org(changer, self.org_id)
                 changer.execute("UPDATE memberships SET role='staff' WHERE org_id=%s AND user_id=%s", membership)
                 self.assertEqual(member(reader, *membership), "owner")
                 reader_pid = reader.info.backend_pid
-                scope = pool.submit(access, reader, *membership, write=True)
+                scope = pool.submit(read_scope)
                 self.wait_for_blocked_request(changer, reader_pid)
             self.assertEqual(scope.result(timeout=5).role, "staff")
 
@@ -218,6 +223,67 @@ class PrivilegedWrites(unittest.TestCase):
         }, dict(self.admin, **{"Idempotency-Key": secrets.token_hex(12)}))["order"]["id"]
         detail = "/api/orders/" + order
         return self.call("POST", detail + "/pay", 200, {"card_number": "4242424242424242"})
+
+    def check_financial_write_and_logout(self, *, cancel, logout_first):
+        self.add("owner")
+        paid = self.paid_order()
+        order_id = paid["order"]["id"]
+        key = secrets.token_hex(12)
+        path = self.event + "/cancel" if cancel else f"{self.org}/orders/{order_id}/refunds"
+        payload = {} if cancel else {"json": {"ticket_ids": [paid["tickets"][0]["id"]]}}
+        headers = self.actor if cancel else {**self.actor, "Idempotency-Key": key}
+        client, write_pids = self.tracked_client()
+        logout_client, logout_pids = self.tracked_client()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with connection() as blocker:
+                if logout_first:
+                    lock_org(blocker, self.org_id)
+                else:
+                    # The event lock parks a financial write after it has acquired its session lock.
+                    blocker.execute("SELECT id FROM events WHERE id=%s FOR UPDATE", (paid["order"]["event_id"],))
+                write = pool.submit(client.post, path, headers=headers, **payload)
+                write_pid = write_pids.get(timeout=5)
+                self.wait_for_blocked_request(blocker, write_pid)
+                logout = pool.submit(logout_client.post, "/api/auth/logout", headers=self.actor)
+                if logout_first:
+                    self.assertEqual(logout.result(timeout=5).status_code, 204)
+                else:
+                    self.wait_for_blocked_request(blocker, logout_pids.get(timeout=5), blocked_by=write_pid)
+            reply = write.result(timeout=5)
+            self.assertEqual(logout.result(timeout=5).status_code, 204)
+
+        self.call("GET", "/api/me", 401, headers=self.actor)
+        detail = self.call("GET", "/api/orders/" + order_id, 200)
+        refunded = self.call("GET", self.org + "/ledger", 200)["summary"]["refunded_cents"]
+        event_status = self.call("GET", self.event, 200)["event"]["status"]
+        with connection() as conn:
+            refunds = conn.execute("SELECT count(*) AS n FROM refunds WHERE order_id=%s", (order_id,)).fetchone()["n"]
+            receipt = conn.execute("SELECT 1 FROM idempotency WHERE user_id=%s AND operation='refund' AND key=%s",
+                                   (self.user["id"], key)).fetchone()
+        if logout_first:
+            self.assertEqual(reply.status_code, 401, reply.json)
+            self.assertEqual(reply.json["error"]["code"], "unauthenticated")
+            self.assertEqual(detail, paid)
+            self.assertEqual((event_status, refunded, refunds), ("published", 0, 0))
+            self.assertIsNone(receipt)
+        else:
+            self.assertEqual(reply.status_code, 200 if cancel else 201, reply.json)
+            self.assertEqual(detail["tickets"][0]["status"], "void")
+            self.assertEqual(detail["order"]["status"], "refunded")
+            self.assertEqual((event_status, refunded, refunds), ("cancelled" if cancel else "published", 100, 1))
+            self.assertEqual(receipt is not None, not cancel)
+
+    def test_logout_before_refund(self):
+        self.check_financial_write_and_logout(cancel=False, logout_first=True)
+
+    def test_logout_before_event_cancellation(self):
+        self.check_financial_write_and_logout(cancel=True, logout_first=True)
+
+    def test_refund_before_logout(self):
+        self.check_financial_write_and_logout(cancel=False, logout_first=False)
+
+    def test_event_cancellation_before_logout(self):
+        self.check_financial_write_and_logout(cancel=True, logout_first=False)
 
     def test_refund_follows_current_owner_role(self):
         paid = self.paid_order()

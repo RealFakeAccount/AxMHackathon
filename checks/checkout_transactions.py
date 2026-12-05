@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 from unittest.mock import patch
 
-from app import create_app, inventory
+from app import commerce, create_app, inventory
 from app.db import connection, db
 
 
@@ -57,6 +57,35 @@ class CheckoutTransactions(unittest.TestCase):
         retried = self.order(kind, 2, key)
         self.assertEqual(retried.status_code, 201, retried.json)
         self.assertEqual(len(retried.json["tickets"]), 2)
+
+    def test_logout_during_payment_validation_preserves_the_hold(self):
+        kind = self.publish_type(100)
+        pending = self.order(kind, 1, secrets.token_hex(16))
+        self.assertEqual(pending.status_code, 201, pending.json)
+        order_id = pending.json["order"]["id"]
+        logout_app = create_app()
+        read_body = commerce.body
+
+        @logout_app.before_request
+        def bound_logout_wait():
+            db().execute("SET LOCAL lock_timeout = '2s'")
+
+        def logout_after_input(*args):
+            values = read_body(*args)
+            with logout_app.test_client() as client:
+                self.assertEqual(client.post("/api/auth/logout", headers=self.headers).status_code, 204)
+            return values
+
+        with patch.object(commerce, "body", side_effect=logout_after_input):
+            result = self.client.post("/api/orders/" + order_id + "/pay", headers=self.headers,
+                                      json={"card_number": "4242424242424242"})
+        self.assertEqual(result.status_code, 401, result.json)
+        self.assertEqual(self.client.get("/api/me", headers=self.headers).status_code, 401)
+        with connection() as conn:
+            order = inventory.read_order(conn, order_id)
+            self.assertEqual((order["status"], order["card_last4"]), ("pending", None))
+            self.assertIsNone(conn.execute("SELECT 1 FROM tickets WHERE order_id=%s", (order_id,)).fetchone())
+            self.assertIsNone(conn.execute("SELECT 1 FROM ledger WHERE order_id=%s", (order_id,)).fetchone())
 
     def test_payment_rechecks_expiry_after_wait_for_order_lock(self):
         payer_pid = Queue()

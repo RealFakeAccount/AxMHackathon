@@ -93,12 +93,13 @@ def me():
 @bp.post("/orgs")
 def create_org():
     conn = db()
-    user = auth(conn)
+    auth(conn)
     data = body({"name", "slug"}, {"name", "slug"})
     name = text_value(data["name"], 512)
     slug = text_value(data["slug"], 40)
     if not re.fullmatch("[a-z0-9-]{3,40}", slug):
         fail(400)
+    user = auth(conn, lock_session=True)
     org = conn.execute("""INSERT INTO orgs(name,slug) VALUES (%s,%s) ON CONFLICT DO NOTHING
                           RETURNING id,name,slug""", (name, slug)).fetchone()
     if not org:
@@ -155,6 +156,8 @@ def add_member(org_id):
     new_role = validate_role(data["role"])
     lock_org(conn, org_id)
     owner(member(conn, org_id, auth(conn, lock_session=True)["id"]))
+    # Teams rules 1 and 3 grant new staff org-wide event access here. If the
+    # separate first-team assignment fails, that access stays in effect.
     added = conn.execute("""INSERT INTO memberships(org_id,user_id,role) VALUES (%s,%s,%s)
                             ON CONFLICT DO NOTHING RETURNING role""",
                          (org_id, target["id"], new_role)).fetchone()

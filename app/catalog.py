@@ -6,7 +6,7 @@ from flask import Blueprint, request
 
 from .common import APIError, EVENT_FIELDS, RESOURCE_ID, auth, body, fail, no_body, org_event, page, text_value, utc
 from .db import db
-from .team_access import access, scoped_event
+from .team_access import access, access_for_write, scoped_event
 
 
 bp = Blueprint("catalog", __name__)
@@ -137,7 +137,7 @@ def detail(conn, event, public=False):
 
 
 def staff_event(conn, org_id, event_id, *, lock=False):
-    scope = access(conn, org_id, auth(conn)["id"], write=lock)
+    scope = access_for_write(conn, org_id) if lock else access(conn, org_id, auth(conn)["id"])
     return scope, scoped_event(conn, scope, org_id, event_id, lock=lock)
 
 
@@ -182,7 +182,7 @@ def create_event(org_id):
     user_id = auth(conn)["id"]
     scope = access(conn, org_id, user_id)
     data = event_body(conn, org_id, scope)
-    scope = access(conn, org_id, user_id, write=True)
+    scope = access_for_write(conn, org_id)
     team_id = assigned_team(conn, org_id, scope, data)
     values = event_values(data)
     row = conn.execute(f"""INSERT INTO events(org_id,team_id,title,description,timezone,starts_at_local,

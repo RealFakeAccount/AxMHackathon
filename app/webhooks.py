@@ -16,9 +16,9 @@ from urllib.parse import quote, urlsplit
 
 from flask import Blueprint
 
-from .common import auth, body, fail, lock_org, no_body, page, uid, utc
+from .common import auth, body, fail, no_body, page, uid, utc
 from .db import connection, db
-from .team_access import access
+from .team_access import access, access_for_write
 
 bp = Blueprint("webhooks", __name__)
 EVENTS = {"order.paid", "order.refunded", "ticket.checked_in", "waitlist.promoted", "event.cancelled"}
@@ -89,10 +89,9 @@ def _hook_json(row):
     return {**{k: row[k] for k in ("id", "org_id", "url", "events")}, "created_at": utc(row["created_at"])}
 
 
-def _subscription_lead(conn, org_id, hook_id=None):
+def _subscription_lead(conn, org_id, hook_id=None, *, write=False):
     """Return the lead's identity, or None for organization-wide owner access."""
-    user_id = auth(conn)["id"]
-    scope = access(conn, org_id, user_id)
+    scope = access_for_write(conn, org_id) if write else access(conn, org_id, auth(conn)["id"])
     if hook_id is not None:
         hook = conn.execute("SELECT lead_user_id FROM webhooks WHERE org_id=%s AND id=%s",
                             (org_id, hook_id)).fetchone()
@@ -102,9 +101,9 @@ def _subscription_lead(conn, org_id, hook_id=None):
         return None
     if not scope.led:
         fail(403)
-    if hook_id is not None and hook["lead_user_id"] != user_id:
+    if hook_id is not None and hook["lead_user_id"] != scope.user_id:
         fail(404)
-    return user_id
+    return scope.user_id
 
 
 @bp.post("/orgs/<org_id>/webhooks")
@@ -120,10 +119,9 @@ def create(org_id):
         _destination(values["url"], time.monotonic() + TIMEOUT)
     except InvalidDestination:
         fail(400, message="Invalid webhook destination.")
-    # Imports can share this lock. Membership changes must wait until registration commits.
+    # Resolve the destination before taking the shared organization and session locks.
     conn = db()
-    lock_org(conn, org_id, shared=True)
-    lead_id = _subscription_lead(conn, org_id)
+    lead_id = _subscription_lead(conn, org_id, write=True)
     secret = secrets.token_urlsafe(32)
     hook = conn.execute(
         """INSERT INTO webhooks (org_id, url, events, secret, lead_user_id) VALUES (%s,%s,%s,%s,%s)
@@ -148,8 +146,7 @@ def delete(org_id, hook_id):
     conn = db()
     _subscription_lead(conn, org_id, hook_id)
     no_body()
-    lock_org(conn, org_id, shared=True)
-    _subscription_lead(conn, org_id, hook_id)
+    _subscription_lead(conn, org_id, hook_id, write=True)
     if not conn.execute("DELETE FROM webhooks WHERE org_id=%s AND id=%s", (org_id, hook_id)).rowcount:
         fail(404, "not_found")
     return "", 204

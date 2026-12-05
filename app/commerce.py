@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 from . import inventory
 from .common import auth, body, fail, no_body, owner, page
 from .db import db
-from .team_access import access, scoped_event
+from .team_access import access, access_for_write, scoped_event
 
 bp = Blueprint('commerce', __name__)
 
@@ -113,11 +113,12 @@ def now(conn):
 @bp.post('/events/<event_id>/orders')
 def create_order(event_id):
     conn = db()
-    user = auth(conn)
+    auth(conn)
     public_event(conn, event_id)
     data = body({'items'}, {'items'})
     key = idempotency_key()
     units = normalize_items(data['items'])
+    user = auth(conn, lock_session=True)
     fingerprint, previous = prior_result(conn, user['id'], 'order', key, [event_id, units])
     if previous and previous['fingerprint'] == fingerprint:
         # The key may have waited on another request. Recheck event visibility
@@ -157,6 +158,7 @@ def pay(order_id):
     card = body({'card_number'}, {'card_number'})['card_number']
     if card not in ('4242424242424242', '4000000000000002'):
         fail(400, 'invalid_card')
+    auth(conn, lock_session=True)
     # Payment consumes a hold already counted in inventory. Different orders may
     # settle together; the shared event lock still excludes refunds, expiry and cancellation.
     # Take the order lock before testing its deadline, including time spent waiting
@@ -186,6 +188,7 @@ def cancel_order(order_id):
     user = auth(conn)
     event = order_event(conn, user, order_id, buyer_only=True)
     no_body()
+    auth(conn, lock_session=True)
     order = locked_order(conn, event, order_id)
     updated = conn.execute("""UPDATE orders SET status='cancelled' WHERE id=%s AND status='pending'
                               AND expires_at>clock_timestamp() RETURNING id""", (order_id,)).fetchone()
@@ -248,14 +251,14 @@ def refund(org_id, order_id):
     if len(set(ids)) != len(ids):
         fail(400, message='A ticket can only be listed once per refund.')
     ids = sorted(ids)
-    scope = access(conn, org_id, user['id'], write=True)
+    scope = access_for_write(conn, org_id)
     event = scoped_event(conn, scope, org_id, event['id'], lock=True)
     require_refund_access(scope, event['team_id'])
     order = inventory.read_order(conn, order_id)
     tickets = conn.execute('SELECT * FROM tickets WHERE order_id=%s AND id=ANY(%s)', (order_id, ids)).fetchall()
     if len(tickets) != len(ids):
         fail(400, message='One or more tickets do not belong to this order.')
-    fingerprint, previous = prior_result(conn, user['id'], 'refund', key, [order_id, ids])
+    fingerprint, previous = prior_result(conn, scope.user_id, 'refund', key, [order_id, ids])
     if previous:
         if previous['fingerprint'] != fingerprint:
             fail(409, 'idempotency_conflict')
@@ -267,7 +270,7 @@ def refund(org_id, order_id):
     if any(t['status'] == 'checked_in' for t in tickets):
         fail(409, 'ticket_checked_in')
     result = inventory.refund_tickets(conn, event, order, tickets)
-    remember(conn, user['id'], 'refund', key, fingerprint, result)
+    remember(conn, scope.user_id, 'refund', key, fingerprint, result)
     return result, 201
 
 
@@ -306,7 +309,7 @@ def cancel_event(org_id, event_id):
     scoped_event(conn, scope, org_id, event_id)
     owner(scope.role)
     no_body()
-    scope = access(conn, org_id, user['id'], write=True)
+    scope = access_for_write(conn, org_id)
     event = scoped_event(conn, scope, org_id, event_id, lock=True)
     owner(scope.role)
     if event['status'] == 'cancelled':
@@ -330,6 +333,8 @@ def waitlist(event_id, type_id):
     if not exists:
         fail(404, 'not_found')
     no_body()
+    if request.method in ('POST', 'DELETE'):
+        auth(conn, lock_session=True)
     event = public_event(conn, event_id, lock=True)
     inventory.expire_event(conn, event)
     tt = conn.execute('SELECT * FROM ticket_types WHERE id=%s AND event_id=%s', (type_id, event_id)).fetchone()

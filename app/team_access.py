@@ -1,11 +1,12 @@
 """Effective event permissions for one organization member."""
 from dataclasses import dataclass
 
-from .common import fail, lock_org, org_event
+from .common import auth, fail, lock_org, org_event
 
 
 @dataclass(frozen=True)
 class TeamAccess:
+    user_id: str
     role: str
     covered: frozenset[str] | None
     led: frozenset[str]
@@ -17,11 +18,15 @@ class TeamAccess:
         return team_id in self.led
 
 
-def access(conn, org_id, user_id, *, write=False):
-    if write:
-        # Lock the organization before the event. A fresh READ COMMITTED statement
-        # below sees membership changes committed while waiting for this lock.
-        lock_org(conn, org_id, shared=True)
+def access_for_write(conn, org_id):
+    # Membership edits and logout must each finish before this check or wait
+    # for the write to commit. Take both locks before locking the target event.
+    lock_org(conn, org_id, shared=True)
+    user_id = auth(conn, lock_session=True)["id"]
+    return access(conn, org_id, user_id)
+
+
+def access(conn, org_id, user_id):
     # Read org membership and the team tree in one snapshot. A revoked member
     # must never be mistaken for unrestricted staff with zero team memberships.
     row = conn.execute("""
@@ -43,7 +48,7 @@ def access(conn, org_id, user_id, *, write=False):
         fail(404)
     # Teams addendum, permission rules 1, 3 and 4: staff join the org first
     # and can see every event until an owner assigns their first team.
-    return TeamAccess(row["role"], frozenset(row["covered"]) or None, frozenset(row["led"]))
+    return TeamAccess(user_id, row["role"], frozenset(row["covered"]) or None, frozenset(row["led"]))
 
 
 def scoped_event(conn, scope, org_id, event_id, *, lock=False):

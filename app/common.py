@@ -123,8 +123,8 @@ def auth(conn, *, lock_session=False):
                JOIN sessions s ON s.user_id = u.id
                WHERE s.token_hash = %s AND s.expires_at > clock_timestamp()"""
     if lock_session:
-        # Logout deletes this row. A valid permission write keeps its session
-        # through commit, and an earlier logout makes this lookup return no row.
+        # Logout deletes this row. Concurrent writes can share it through
+        # commit, and an earlier logout makes this lookup return no row.
         query += " FOR KEY SHARE OF s"
     user = conn.execute(query, (token_digest(),)).fetchone()
     if not user:
