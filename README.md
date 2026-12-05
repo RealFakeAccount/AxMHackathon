@@ -118,7 +118,7 @@ The December 5 diagnostic ran 36 bookings on one Gunicorn worker with one servin
 | 10 Adult + 10 Youth | 12 KiB | 66.3 KiB | 5.91 ms | 9,824 B |
 | 25 each of 4 types | 56 KiB | 220.2 KiB | 8.64 ms | 47,440 B |
 
-The highest worker RSS observed during a measured request was 50.07 MiB. RSS growth depends on memory the worker can reuse. These serial measurements cover the API through response serialization. Database memory, socket writes and concurrent multi-type checkout require separate measurements.
+The highest worker RSS observed during a measured request was 50.07 MiB. RSS growth depends on memory the worker can reuse. These serial measurements cover the API through response serialization. A separate 50-buyer check measured the full API container during concurrent checkout, payment, replay and order retrieval. [Concurrent checkout results](docs/benchmarks/checkout-concurrency.md)
 
 ## Configuration and limits
 
