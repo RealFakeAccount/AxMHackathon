@@ -1,0 +1,292 @@
+"""Public HTTP contract for order, inventory, refund and waitlist operations."""
+import hashlib
+import json
+import re
+
+from flask import Blueprint, request
+from psycopg.types.json import Jsonb
+
+from . import inventory
+from .common import auth, body, fail, member, no_body, org_event, owner, page
+from .db import db
+
+bp = Blueprint('commerce', __name__)
+
+
+def public_event(conn, event_id, *, lock=False):
+    query = "SELECT id, org_id, status, starts_at FROM events WHERE id=%s AND status='published'"
+    event = conn.execute(query + (' FOR UPDATE' if lock else ''), (event_id,)).fetchone()
+    if not event:
+        fail(404, 'not_found')
+    return event
+
+
+def order_event(conn, user, order_id, *, buyer_only=False, org_id=None):
+    role = member(conn, org_id, user['id']) if org_id is not None else None
+    scope = conn.execute("""SELECT e.id, e.org_id, o.user_id FROM orders o
+                            JOIN events e ON e.id=o.event_id WHERE o.id=%s""", (order_id,)).fetchone()
+    if not scope or (org_id is not None and scope['org_id'] != org_id):
+        fail(404, 'not_found')
+    if org_id is not None:
+        owner(role)
+    elif user['id'] != scope['user_id']:
+        member(conn, scope['org_id'], user['id'])
+        if buyer_only:
+            fail(403, 'forbidden')
+    return scope
+
+
+def locked_order(conn, event, order_id):
+    conn.execute('SELECT id FROM events WHERE id=%s FOR UPDATE', (event['id'],))
+    return inventory.read_order(conn, order_id)
+
+
+def idempotency_key():
+    key = request.headers.get('Idempotency-Key', '')
+    if not re.fullmatch(r'[ -~]{1,255}', key):
+        fail(400, message='Provide a printable Idempotency-Key of 1 to 255 characters.')
+    return key
+
+
+def prior_result(conn, user_id, operation, key, canonical):
+    encoded = json.dumps(canonical, sort_keys=True, separators=(',', ':')).encode()
+    fingerprint = hashlib.sha256(encoded).hexdigest()
+    lock_name = json.dumps([user_id, operation, key], separators=(',', ':'))
+    conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (lock_name,))
+    record = conn.execute('''SELECT fingerprint,response FROM idempotency
+                             WHERE user_id=%s AND operation=%s AND key=%s''', (user_id, operation, key)).fetchone()
+    return fingerprint, record
+
+
+def remember(conn, user_id, operation, key, fingerprint, response):
+    conn.execute('''INSERT INTO idempotency(user_id,operation,key,fingerprint,response)
+                    VALUES (%s,%s,%s,%s,%s)''', (user_id, operation, key, fingerprint, Jsonb(response)))
+
+
+def normalize_items(lines):
+    if not isinstance(lines, list) or not lines:
+        fail(400, message='items must be a nonempty list.')
+    units = {}
+    for line in lines:
+        if not isinstance(line, dict) or set(line) != {'ticket_type_id', 'quantity'}:
+            fail(400)
+        type_id, quantity = line['ticket_type_id'], line['quantity']
+        if not isinstance(type_id, str) or not type_id or '\x00' in type_id or type(quantity) is not int or quantity < 1:
+            fail(400)
+        units[type_id] = units.get(type_id, 0) + quantity
+    return dict(sorted(units.items()))
+
+
+def now(conn):
+    return conn.execute('SELECT clock_timestamp() AS instant').fetchone()['instant']
+
+
+@bp.post('/events/<event_id>/orders')
+def create_order(event_id):
+    conn = db()
+    user = auth(conn)
+    public_event(conn, event_id)
+    data = body({'items'}, {'items'})
+    key = idempotency_key()
+    units = normalize_items(data['items'])
+    event = public_event(conn, event_id, lock=True)
+    fingerprint, previous = prior_result(conn, user['id'], 'order', key, [event_id, units])
+    if previous and previous['fingerprint'] == fingerprint:
+        return previous['response'], 201
+    inventory.expire_event(conn, event)
+    types = conn.execute('SELECT * FROM ticket_types WHERE event_id=%s AND id=ANY(%s) ORDER BY id',
+                         (event_id, list(units))).fetchall()
+    if len(types) != len(units):
+        fail(400, message='One or more ticket types do not belong to this event.')
+    if any(units[t['id']] > t['max_per_order'] for t in types):
+        fail(400, 'max_per_order_exceeded')
+    if previous:
+        fail(409, 'idempotency_conflict')
+    instant = now(conn)
+    if instant >= event['starts_at'] or any(
+        (t['sales_start'] and instant < t['sales_start']) or (t['sales_end'] and instant >= t['sales_end'])
+        for t in types
+    ):
+        fail(409, 'sales_closed')
+    if any(units[t['id']] > t['quantity'] - t['allocated'] for t in types):
+        fail(409, 'sold_out')
+    items = [{'ticket_type_id': t['id'], 'quantity': units[t['id']], 'price_cents': t['price_cents']} for t in types]
+    response = inventory.new_order(conn, event, user['id'], items)
+    remember(conn, user['id'], 'order', key, fingerprint, response)
+    return response, 201
+
+
+@bp.post('/orders/<order_id>/pay')
+def pay(order_id):
+    conn = db()
+    user = auth(conn)
+    event = order_event(conn, user, order_id, buyer_only=True)
+    card = body({'card_number'}, {'card_number'})['card_number']
+    if card not in ('4242424242424242', '4000000000000002'):
+        fail(400, 'invalid_card')
+    order = locked_order(conn, event, order_id)
+    if order['status'] != 'pending' or order['expires_at'] <= now(conn):
+        fail(409, 'invalid_order_state')
+    if card == '4000000000000002':
+        fail(402, 'payment_declined')
+    updated = conn.execute("""UPDATE orders SET status='paid',card_last4=%s WHERE id=%s
+                              AND status='pending' AND expires_at>clock_timestamp() RETURNING id""",
+                           (card[-4:], order_id)).fetchone()
+    if not updated:
+        fail(409, 'invalid_order_state')
+    order.update(status='paid', card_last4=card[-4:])
+    tickets = inventory.issue_tickets(conn, event, order)
+    return {'order': inventory.order_json(order), 'tickets': tickets}
+
+
+@bp.post('/orders/<order_id>/cancel')
+def cancel_order(order_id):
+    conn = db()
+    user = auth(conn)
+    event = order_event(conn, user, order_id, buyer_only=True)
+    no_body()
+    order = locked_order(conn, event, order_id)
+    updated = conn.execute("""UPDATE orders SET status='cancelled' WHERE id=%s AND status='pending'
+                              AND expires_at>clock_timestamp() RETURNING id""", (order_id,)).fetchone()
+    if not updated:
+        fail(409, 'invalid_order_state')
+    order['status'] = 'cancelled'
+    inventory.release_units(conn, event, {i['ticket_type_id']: i['quantity'] for i in order['items']})
+    return {'order': inventory.order_json(order)}
+
+
+@bp.get('/orders/<order_id>')
+def get_order(order_id):
+    conn = db()
+    conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+    user = auth(conn)
+    order_event(conn, user, order_id)
+    order = inventory.read_order(conn, order_id)
+    tickets = conn.execute('SELECT * FROM tickets WHERE order_id=%s ORDER BY created_at,id', (order_id,)).fetchall()
+    return {'order': inventory.order_json(order), 'tickets': [inventory.ticket_json(t) for t in tickets]}
+
+
+@bp.get('/me/orders')
+def my_orders():
+    conn = db()
+    user = auth(conn)
+    return page(conn, inventory.ORDER_SELECT + ' WHERE o.user_id=%s', (user['id'],), serialize=inventory.order_json)
+
+
+@bp.get('/me/tickets')
+def my_tickets():
+    conn = db()
+    user = auth(conn)
+    return page(conn, 'SELECT * FROM tickets WHERE lower(holder_email)=lower(%s)', (user['email'],),
+                serialize=inventory.ticket_json)
+
+
+@bp.get('/orgs/<org_id>/orders')
+def org_orders(org_id):
+    conn = db()
+    user = auth(conn)
+    member(conn, org_id, user['id'])
+    query = inventory.ORDER_SELECT + ' JOIN events e ON e.id=o.event_id WHERE e.org_id=%s'
+    return page(conn, query, (org_id,), serialize=inventory.order_json)
+
+
+@bp.post('/orgs/<org_id>/orders/<order_id>/refunds')
+def refund(org_id, order_id):
+    conn = db()
+    user = auth(conn)
+    event = order_event(conn, user, order_id, org_id=org_id)
+    ids = body({'ticket_ids'}, {'ticket_ids'})['ticket_ids']
+    key = idempotency_key()
+    if not isinstance(ids, list) or not ids or any(not isinstance(i, str) or not i or '\x00' in i for i in ids):
+        fail(400)
+    if len(set(ids)) != len(ids):
+        fail(400, message='A ticket can only be listed once per refund.')
+    ids = sorted(ids)
+    order = locked_order(conn, event, order_id)
+    owner(member(conn, org_id, user['id']))
+    tickets = conn.execute('SELECT * FROM tickets WHERE order_id=%s AND id=ANY(%s)', (order_id, ids)).fetchall()
+    if len(tickets) != len(ids):
+        fail(400, message='One or more tickets do not belong to this order.')
+    fingerprint, previous = prior_result(conn, user['id'], 'refund', key, [order_id, ids])
+    if previous:
+        if previous['fingerprint'] != fingerprint:
+            fail(409, 'idempotency_conflict')
+        return previous['response'], 201
+    if order['status'] not in ('paid', 'partially_refunded'):
+        fail(409, 'invalid_order_state')
+    if any(t['status'] == 'void' for t in tickets):
+        fail(409, 'already_refunded')
+    if any(t['status'] == 'checked_in' for t in tickets):
+        fail(409, 'ticket_checked_in')
+    result = inventory.refund_tickets(conn, event, order, tickets)
+    remember(conn, user['id'], 'refund', key, fingerprint, result)
+    return result, 201
+
+
+@bp.get('/orgs/<org_id>/ledger')
+def ledger(org_id):
+    conn = db()
+    conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+    user = auth(conn)
+    owner(member(conn, org_id, user['id']))
+    result = page(conn, 'SELECT id,org_id,order_id,type,amount_cents,created_at FROM ledger WHERE org_id=%s', (org_id,))
+    sums = conn.execute('''SELECT coalesce(sum(amount_cents) FILTER (WHERE type='payment'),0)::bigint AS gross_cents,
+                                  coalesce(sum(amount_cents) FILTER (WHERE type='refund'),0)::bigint AS refunded_cents
+                           FROM ledger WHERE org_id=%s''', (org_id,)).fetchone()
+    sums['net_cents'] = sums['gross_cents'] - sums['refunded_cents']
+    result['summary'] = sums
+    return result
+
+
+@bp.post('/orgs/<org_id>/events/<event_id>/cancel')
+def cancel_event(org_id, event_id):
+    from .catalog import event_view
+
+    conn = db()
+    user = auth(conn)
+    role = member(conn, org_id, user['id'])
+    org_event(conn, org_id, event_id)
+    owner(role)
+    no_body()
+    event = org_event(conn, org_id, event_id, lock=True)
+    owner(member(conn, org_id, user['id']))
+    if event['status'] == 'cancelled':
+        fail(409, 'event_cancelled')
+    return {'event': event_view(inventory.cancel_event(conn, event))}
+
+
+def waitlist_position(conn, type_id, user_id):
+    row = conn.execute('''SELECT position FROM (SELECT user_id,row_number() OVER (ORDER BY created_at,id) AS position
+                           FROM waitlist WHERE ticket_type_id=%s) ranked WHERE user_id=%s''', (type_id,user_id)).fetchone()
+    return row['position'] if row else None
+
+
+@bp.route('/events/<event_id>/ticket-types/<type_id>/waitlist', methods=['POST', 'DELETE'])
+@bp.get('/events/<event_id>/ticket-types/<type_id>/waitlist/me')
+def waitlist(event_id, type_id):
+    conn = db()
+    user = auth(conn)
+    exists = conn.execute("""SELECT 1 FROM ticket_types t JOIN events e ON t.event_id=e.id
+                             WHERE e.id=%s AND t.id=%s AND e.status='published'""", (event_id, type_id)).fetchone()
+    if not exists:
+        fail(404, 'not_found')
+    no_body()
+    event = public_event(conn, event_id, lock=True)
+    inventory.expire_event(conn, event)
+    tt = conn.execute('SELECT * FROM ticket_types WHERE id=%s AND event_id=%s', (type_id, event_id)).fetchone()
+    if request.method in ('GET', 'HEAD', 'DELETE'):
+        position = waitlist_position(conn, type_id, user['id'])
+        if position is None:
+            fail(404, 'not_found')
+        if request.method == 'DELETE':
+            conn.execute('DELETE FROM waitlist WHERE ticket_type_id=%s AND user_id=%s', (type_id, user['id']))
+            return '', 204
+        return {'position': position}
+    if now(conn) >= event['starts_at']:
+        fail(409, 'sales_closed')
+    if tt['quantity'] != tt['allocated']:
+        fail(409, 'not_sold_out')
+    if waitlist_position(conn, type_id, user['id']) is not None:
+        fail(409, 'already_on_waitlist')
+    conn.execute('INSERT INTO waitlist(event_id,ticket_type_id,user_id) VALUES (%s,%s,%s)', (event_id,type_id,user['id']))
+    return {'position': waitlist_position(conn, type_id, user['id'])}, 201
