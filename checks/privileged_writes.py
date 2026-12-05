@@ -5,13 +5,14 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from queue import Queue
+from threading import Barrier
 from unittest.mock import patch
 
 from flask import after_this_request
 from PIL import Image
 from psycopg.errors import LockNotAvailable
 
-from app import attendees, catalog, commerce, create_app, teams, webhooks
+from app import attendees, catalog, commerce, create_app, identity, teams, webhooks
 from app.common import lock_org, member
 from app.team_access import access_for_write
 from app.db import connection, db
@@ -132,6 +133,52 @@ class PrivilegedWrites(unittest.TestCase):
                 scope = pool.submit(read_scope)
                 self.wait_for_blocked_request(changer, reader_pid)
             self.assertEqual(scope.result(timeout=5).role, "staff")
+
+    def test_two_authorized_owners_demoting_each_other(self):
+        self.add("owner")
+        admin_id = self.call("GET", "/api/me", 200)["user"]["id"]
+        actor_id = self.user["id"]
+        both_owners = Barrier(2, timeout=5)
+
+        def contested_lock(conn, org_id):
+            # Both requests have passed the owner check before either can take
+            # the real PostgreSQL lock and commit its change.
+            both_owners.wait()
+            lock_org(conn, org_id)
+
+        with patch.object(identity, "lock_org", side_effect=contested_lock), ThreadPoolExecutor(2) as pool:
+            futures = [
+                pool.submit(self.app.test_client().patch, f"{self.members}/{target}",
+                            headers=headers, json={"role": "staff"})
+                for target, headers in ((actor_id, self.admin), (admin_id, self.actor))
+            ]
+            replies = [future.result(timeout=8) for future in futures]
+        self.assertCountEqual([reply.status_code for reply in replies], [200, 409])
+        changed = next(reply.json for reply in replies if reply.status_code == 200)
+        rejected = next(reply.json for reply in replies if reply.status_code == 409)
+        self.assertEqual(rejected["error"]["code"], "last_owner")
+        self.assertEqual(changed["role"], "staff")
+        demoted = actor_id if replies[0].status_code == 200 else admin_id
+        self.assertEqual(changed["user"]["id"], demoted)
+        roster = self.call("GET", self.members, 200)["items"]
+        roles = {item["user"]["id"]: item["role"] for item in roster}
+        self.assertEqual(roles, {uid: "staff" if uid == demoted else "owner" for uid in (actor_id, admin_id)})
+
+    def test_pending_owner_grant_rechecks_demoted_caller(self):
+        self.add("owner")
+        client, pids = self.tracked_client()
+        with ThreadPoolExecutor(1) as pool:
+            with connection() as changer:
+                lock_org(changer, self.org_id)
+                grant = pool.submit(client.patch, self.member, headers=self.actor, json={"role": "owner"})
+                self.wait_for_blocked_request(changer, pids.get(timeout=5))
+                changer.execute("UPDATE memberships SET role='staff' WHERE org_id=%s AND user_id=%s",
+                               (self.org_id, self.user["id"]))
+            reply = grant.result(timeout=5)
+        self.assertEqual(reply.status_code, 403)
+        self.assertEqual(reply.json["error"]["code"], "forbidden")
+        with connection() as observer:
+            self.assertEqual(member(observer, self.org_id, self.user["id"]), "staff")
 
     def test_pending_permission_edits_recheck_session_after_logout(self):
         self.add("owner")

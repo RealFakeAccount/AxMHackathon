@@ -1,8 +1,6 @@
 import unittest
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from threading import Barrier
 
 from checks.client import Client
 
@@ -41,6 +39,29 @@ class IdentityCatalogChecks(unittest.TestCase):
         self.check_error(self.api.call("POST", "/api/auth/login", bad), 429, "rate_limited")
         self.check_error(self.api.call("POST", "/api/auth/login", credentials), 429, "rate_limited")
 
+    def test_add_member_error_precedence(self):
+        owner, staff, outsider = [self.api.user() for _ in range(3)]
+        org = self.api.org(owner["token"])
+        members = f"/api/orgs/{org['id']}/members"
+        existing = {"email": staff["user"]["email"].upper(), "role": "staff"}
+        self.api.expect(201, "POST", members, existing, owner["token"])
+        missing = {"email": f"{uuid.uuid4().hex}@example.test", "role": "staff"}
+        for token, data, status, code in (
+            (None, dict(missing, extra=True), 401, "unauthenticated"),
+            (outsider["token"], existing, 404, "not_found"),
+            (owner["token"], dict(missing, extra=True), 404, "not_found"),
+            (owner["token"], {"email": missing["email"]}, 404, "not_found"),
+            (staff["token"], missing, 404, "not_found"),
+            (staff["token"], dict(existing, extra=True), 403, "forbidden"),
+            (staff["token"], {"email": []}, 403, "forbidden"),
+            (owner["token"], {"role": "staff"}, 400, "validation_error"),
+            (owner["token"], {"email": "bad\0@example.test", "role": "staff"}, 400, "validation_error"),
+            (owner["token"], dict(existing, extra=True), 400, "validation_error"),
+            (owner["token"], existing, 409, "already_member"),
+        ):
+            with self.subTest(data=data, status=status):
+                self.check_error(self.api.call("POST", members, data, token), status, code)
+
     def test_org_scope_and_error_precedence(self):
         creator, stranger, staff = [self.api.user() for _ in range(3)]
         org = self.api.org(creator["token"])
@@ -63,32 +84,23 @@ class IdentityCatalogChecks(unittest.TestCase):
         self.check_error(self.api.call("GET", f"/api/orgs/{foreign_org['id']}/events/{event['id']}",
                                        token=stranger["token"]), 404, "not_found")
 
-    def test_last_owner_cannot_be_removed_under_race(self):
+    def test_last_owner_and_already_demoted_staff(self):
         alice, bob = self.api.user(), self.api.user()
         org = self.api.org(alice["token"])
         path = f"/api/orgs/{org['id']}/members"
         self.assertEqual(self.api.call("POST", path, {"email": bob["user"]["email"], "role": "owner"},
                                        alice["token"])[0], 201)
-        barrier = Barrier(2, timeout=5)
-
-        def demote(pair):
-            caller, target = pair
-            barrier.wait()
-            return self.api.call("PATCH", f"{path}/{target['user']['id']}", {"role": "staff"}, caller["token"])
-
-        with ThreadPoolExecutor(2) as pool:
-            outcomes = list(pool.map(demote, ((alice, bob), (bob, alice))))
-        self.assertEqual(sum(status == 200 for status, _ in outcomes), 1, outcomes)
-        # A request authorized after the competing commit sees its newly demoted staff role.
-        losing = next((status, payload["error"]["code"]) for status, payload in outcomes if status != 200)
-        self.assertIn(losing, ((409, "last_owner"), (403, "forbidden")))
+        alice_path = f"{path}/{alice['user']['id']}"
+        bob_path = f"{path}/{bob['user']['id']}"
+        demote = {"role": "staff"}
+        self.assertEqual(self.api.call("PATCH", bob_path, demote, alice["token"])[0], 200)
+        self.check_error(self.api.call("PATCH", alice_path, demote, bob["token"]), 403, "forbidden")
+        self.check_error(self.api.call("PATCH", alice_path, demote, alice["token"]), 409, "last_owner")
+        self.check_error(self.api.call("DELETE", alice_path, token=alice["token"]), 409, "last_owner")
         status, members = self.api.call("GET", path, token=alice["token"])
         self.assertEqual(status, 200)
-        owners = [item["user"]["id"] for item in members["items"] if item["role"] == "owner"]
-        self.assertEqual(len(owners), 1)
-        current_owner = next(u for u in (alice, bob) if u["user"]["id"] == owners[0])
-        self.check_error(self.api.call("DELETE", f"{path}/{owners[0]}", token=current_owner["token"]),
-                         409, "last_owner")
+        roles = {item["user"]["id"]: item["role"] for item in members["items"]}
+        self.assertEqual(roles, {alice["user"]["id"]: "owner", bob["user"]["id"]: "staff"})
 
     def test_local_time_conversion_patching_and_publication(self):
         token = self.api.user()["token"]

@@ -5,7 +5,7 @@ import secrets
 from flask import Blueprint, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from .common import auth, body, fail, lock_org, member, no_body, owner, page, text_value, token_digest
+from .common import APIError, auth, body, fail, lock_org, member, no_body, owner, page, text_value, token_digest
 from .db import db
 
 
@@ -147,12 +147,18 @@ def add_member(org_id):
     conn = db()
     user = auth(conn)
     role = member(conn, org_id, user["id"])
-    owner(role)
-    data = body({"email","role"}, {"email","role"})
-    email = email_value(data["email"])
+    # A supplied account that does not exist takes precedence over role and body errors.
+    try:
+        submitted = request.get_json(silent=True)
+        email = email_value(submitted.get("email") if isinstance(submitted, dict) else None)
+    except (APIError, RecursionError, ValueError):
+        owner(role)
+        fail(400)
     target = conn.execute("SELECT id,email,name FROM users WHERE email=%s", (email,)).fetchone()
     if not target:
         fail(404)
+    owner(role)
+    data = body({"email","role"}, {"email","role"})
     new_role = validate_role(data["role"])
     lock_org(conn, org_id)
     owner(member(conn, org_id, auth(conn, lock_session=True)["id"]))
@@ -186,13 +192,16 @@ def change_member(org_id, user_id):
                           (org_id, user_id)).fetchone()
     if not target:
         fail(404)
-    owner(member(conn, org_id, caller["id"]))
+    current_role = member(conn, org_id, caller["id"])
     if target["role"] == "owner" and new_role != "owner":
         other = conn.execute("""SELECT 1 FROM memberships WHERE org_id=%s
                                 AND role='owner' AND user_id<>%s LIMIT 1""",
                              (org_id, user_id)).fetchone()
         if not other:
+            # Both owners can pass the initial check. The losing demotion
+            # must report last_owner once it acquires the organization lock.
             fail(409, "last_owner")
+    owner(current_role)
     if new_role is None:
         conn.execute("DELETE FROM memberships WHERE org_id=%s AND user_id=%s", (org_id, user_id))
         return "", 204
